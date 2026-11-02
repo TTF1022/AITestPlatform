@@ -76,7 +76,9 @@ RUN npx playwright install chromium \
 
 WORKDIR /workspace/backend
 
+# Windows 检出常为 CRLF；shebang 末尾的 \r 会让内核找 /bin/sh\r，报 no such file or directory
 RUN mkdir -p /data/uploads \
+    && sed -i 's/\r$//' /workspace/backend/docker-entrypoint.sh \
     && chmod +x /workspace/backend/docker-entrypoint.sh
 
 EXPOSE 8000
