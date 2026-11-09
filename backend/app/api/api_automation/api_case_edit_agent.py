@@ -199,7 +199,7 @@ def list_sessions(
             ApiCaseEditAgentSession.project_id == project_id,
             ApiCaseEditAgentSession.user_id == user.id,
         )
-        .order_by(ApiCaseEditAgentSession.updated_at.desc())
+        .order_by(ApiCaseEditAgentSession.id.desc())
         .all()
     )
     out: list[CaseEditAgentSessionSummary] = []

@@ -903,8 +903,8 @@ export default function RequirementList() {
     },
     { title: '优先级', dataIndex: 'priority', width: 90, render: (p: string | null) => p ?? '—' },
     {
-      title: '更新时间',
-      dataIndex: 'updated_at',
+      title: '创建时间',
+      dataIndex: 'created_at',
       width: 180,
       render: (v: string) => formatBeijing(v),
     },

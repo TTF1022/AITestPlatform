@@ -81,7 +81,7 @@ def list_specs(
     if search and search.strip():
         q = q.filter(ApiSpec.name.like(f"%{search.strip()}%"))
     total = q.count()
-    rows = q.order_by(ApiSpec.updated_at.desc(), ApiSpec.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = q.order_by(ApiSpec.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiSpecOut](items=[_spec_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

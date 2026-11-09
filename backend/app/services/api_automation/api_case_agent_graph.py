@@ -22,6 +22,7 @@ from app.services.api_automation.api_assertions import response_assert_summary
 from app.services.api_automation.api_case_gen import _sample_context, build_case_blueprints
 from app.services.api_automation.api_scenario_events import emit_log, get_event_bus
 from app.services.api_automation.api_scenario_llm import llm_json
+from app.services.api_automation.openapi_import import normalize_path_template
 from app.services.ai.effective_ai_settings import LlmRuntime
 
 log = logging.getLogger(__name__)
@@ -80,8 +81,9 @@ def _system_prompt() -> str:
         "3) 有数据依赖时引导「配置环境变量」或「改用场景 Agent」，不要伪造多步前置；"
         "4) 正向成功用例可提取常用字段（token、id 等）到 extractors，异常/边界一般不提取；"
         "5) definition_id 必须来自候选；method/path 与接口一致；每个接口 cases 不超过 12 条；"
-        "6) 断言优先 status + 信封字段 exists/eq；禁止编造随机 expected；"
-        "7) tags 使用 auto-gen / positive / negative / boundary / required / type / auth 等。"
+        "6) path 路径参数必须用 {{name}}（如 /projects/{{project_id}}），禁止 OpenAPI 单花括号 {name}；不确定时直接抄候选接口 path；"
+        "7) 断言优先 status + 信封字段 exists/eq；禁止编造随机 expected；"
+        "8) tags 使用 auto-gen / positive / negative / boundary / required / type / auth 等。"
     )
 
 
@@ -340,14 +342,14 @@ def normalize_case_plan(
         seen_defs.add(did)
         meta = catalog_by_id.get(did) or {}
         method = str(raw.get("method") or meta.get("method") or "GET").upper()
-        path = str(raw.get("path") or meta.get("path") or "/")
+        path = normalize_path_template(str(raw.get("path") or meta.get("path") or "/"))
         cases: list[dict[str, Any]] = []
         for c in (raw.get("cases") or [])[:_MAX_CASES_PER_DEF]:
             nc = _normalize_case(c, method=method, path=path)
             if nc:
                 nc["method"] = method
                 raw_path = str(c.get("path") or "").strip()
-                nc["path"] = raw_path if "{{" in raw_path else path
+                nc["path"] = normalize_path_template(raw_path if "{{" in raw_path else path)
                 cases.append(nc)
         if not cases:
             errs.append(f"接口 #{did} 没有有效用例")
@@ -591,7 +593,7 @@ def materialize_cases(state: CaseAgentState, *, db: Session) -> dict[str, Any]:
                 name=str(raw.get("name") or f"{definition.name} 用例")[:512],
                 description=str(raw.get("description") or raw.get("rationale") or ""),
                 method=str(raw.get("method") or definition.method or "GET").upper(),
-                path=str(raw.get("path") or definition.path or "/"),
+                path=normalize_path_template(str(raw.get("path") or definition.path or "/")),
                 query_json=_as_str_dict(raw.get("query")),
                 headers_json=_as_str_dict(raw.get("headers")),
                 body_type=str(raw.get("body_type") or "none"),

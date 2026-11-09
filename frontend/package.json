@@ -11,9 +11,11 @@
   },
   "dependencies": {
     "@ant-design/icons": "^6.2.2",
+    "@monaco-editor/react": "^4.7.0",
     "@tanstack/react-query": "^5.100.9",
     "antd": "^6.3.7",
     "docx-preview": "^0.4.1",
+    "monaco-editor": "^0.57.0",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
     "react-markdown": "^10.1.0",

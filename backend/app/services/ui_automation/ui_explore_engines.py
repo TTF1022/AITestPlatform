@@ -19,12 +19,15 @@ from app.services.ui_automation.ui_explore_report import (
     ensure_plan_matrix,
     hydrate_matrix_from_trace,
 )
+from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_EXPLORE_POLICY
 from app.services.ui_automation.ui_node_script import (
     _assert_statements,
     actions_to_node_script,
+    is_runnable_ui_script,
     matrix_to_case_scripts,
     matrix_to_node_script,
     script_has_assert,
+    script_has_missing_stable_locator,
 )
 
 ENGINES = ("playwright", "midscene")
@@ -58,19 +61,24 @@ def explore_task_text(
     ctx: dict[str, str] | None = None,
     username: str = "",
     password: str = "",
+    engine: str = "midscene",
 ) -> str:
     env = merge_explore_ctx(ctx, username=username, password=password)
     var_bits = "".join(
         f"若页面有与键「{k}」语义匹配的输入框，fill 的 value 用 {{{{{k}}}}}。" for k in env
     )
+    policy = MIDSCENE_EXPLORE_POLICY
+    captcha = (
+        "若有图片验证码：Midscene 只读图，再用 Playwright 填入对应验证码输入框，"
+        "然后立刻点击页面上的登录/提交按钮；禁止对验证码图片或刷新按钮做 Input；不要反复空转同一框。"
+        "若提交失败或验证码图已刷新，可点击刷新类控件后重新读图填写。"
+    )
     return (
         f"目标：{goal or '完成用户要求的界面操作'}。"
         f"{var_bits}"
-        "按当前页面可见控件操作：优先用 accessibility snapshot 中的 ref（Playwright）。"
-        "无稳定 locator、canvas 或需视觉理解时可用 Midscene。"
-        "若有图片验证码：可用 Midscene 读图，再用 Playwright 填入对应验证码输入框，"
-        "然后立刻点击页面上的登录/提交按钮；禁止对验证码图片或刷新按钮做 Input；不要反复空转同一框。"
-        "若提交失败或验证码图已刷新，可点击刷新类控件后重新读图填写。"
+        "按当前页面可见控件操作：优先用 accessibility snapshot 中的 ref / role+name（Playwright）。"
+        f"{policy}"
+        f"{captcha}"
         "不要在同一页面无限重复同一操作。"
         "只有离开当前表单页面，或出现明确的成功、失败提示时才结束。"
     )
@@ -185,7 +193,9 @@ def run_playwright_cli_engine(
     plan_obj.setdefault("start_path", start_path or "/")
     explore_goal = str(plan_obj.get("goal") or "")
     if explore_ctx and not skip_login:
-        plan_obj["goal"] = explore_task_text(goal=explore_goal, ctx=explore_ctx)
+        plan_obj["goal"] = explore_task_text(
+            goal=explore_goal, ctx=explore_ctx, engine="midscene"
+        )
     mid_cfg = midscene_model_config
     if mid_cfg is None:
         try:
@@ -199,11 +209,14 @@ def run_playwright_cli_engine(
                 db.close()
         except Exception:  # noqa: BLE001
             mid_cfg = None
+    script_layout = str(incoming.get("_script_layout") or "").strip()
+    if script_layout not in ("scenario", "cases"):
+        script_layout = "scenario" if single_case else "cases"
     if on_log is not None:
-        if single_case:
-            mode = "单条用例"
+        if single_case or script_layout == "scenario":
+            mode = "场景脚本"
         elif not has_preset_matrix:
-            mode = "先探索后拆用例"
+            mode = "用例矩阵（先探索后拆）"
         else:
             mode = "矩阵驱动"
         on_log(
@@ -228,6 +241,7 @@ def run_playwright_cli_engine(
         on_need_human=on_need_human,
         on_screenshot=on_screenshot,
         midscene_model_config=mid_cfg,
+        agent_driver="midscene",
         storage_state=storage_state,
         extra_http_headers=extra_http_headers,
         local_storage=local_storage,
@@ -256,7 +270,14 @@ def run_playwright_cli_engine(
             for step in assert_steps:
                 extra.extend(_assert_statements(step, start_path=start))
             script = _append_script_lines(script, extra)
-        ready = bool((script or "").strip()) and bool(assert_steps)
+        has_assert = bool(assert_steps) or script_has_assert(script)
+        ready = (
+            bool((script or "").strip())
+            and has_assert
+            and is_runnable_ui_script(script)
+            and not script_has_missing_stable_locator(script)
+        )
+        deliver_code = script if ready else ""
         matrix = [
             {
                 "id": "TC-001",
@@ -266,7 +287,7 @@ def run_playwright_cli_engine(
                 "expected": expected,
                 "steps": steps,
                 "ready": ready,
-                "has_assert": bool(assert_steps),
+                "has_assert": has_assert,
             }
         ]
         case_scripts = [
@@ -274,7 +295,7 @@ def run_playwright_cli_engine(
                 "id": "TC-001",
                 "name": case_name,
                 "ready": ready,
-                "code": script,
+                "code": deliver_code,
                 "start_url": start,
                 "needs_auth": False,
                 "is_login": False,
@@ -314,10 +335,12 @@ def run_playwright_cli_engine(
         )
     plan_obj["matrix"] = matrix
     plan_obj["case_scripts"] = case_scripts
+    plan_obj["_script_layout"] = script_layout
     if isinstance(plan, dict):
         plan["matrix"] = matrix
         plan["case_scripts"] = case_scripts
         plan["_single_case"] = single_case
+        plan["_script_layout"] = script_layout
         plan["_explore_finish_reason"] = finish_reason or plan.get("_explore_finish_reason") or ""
 
     ready_codes = [c.get("code") or "" for c in case_scripts if c.get("ready") and (c.get("code") or "").strip()]
@@ -363,10 +386,10 @@ def run_playwright_cli_engine(
         n_ready = sum(1 for c in case_scripts if c.get("ready") and c.get("code"))
         mid_dup = "；已拦截重复 midscene 空转" if finish_reason == REPEATED_MIDSCENE_NOOP else ""
         split_hint = ""
-        if single_case:
-            split_hint = "（单条用例）"
+        if single_case or script_layout == "scenario":
+            split_hint = "（场景脚本）"
         elif not has_preset_matrix and n_ready:
-            split_hint = "（先探索后拆分）"
+            split_hint = "（用例矩阵拆分）"
         on_log(
             f"Playwright CLI 探索完成，{len(annotated)} 步；"
             f"已生成 {n_ready}/{len(case_scripts) or n_ready} 条用例脚本"

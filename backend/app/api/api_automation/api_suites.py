@@ -133,7 +133,7 @@ def list_suites(
     if search and search.strip():
         filtered = filtered.filter(ApiSuite.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(ApiSuite.updated_at.desc(), ApiSuite.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(ApiSuite.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiSuiteOut](items=[_suite_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

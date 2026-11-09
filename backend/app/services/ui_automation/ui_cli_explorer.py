@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -16,16 +17,19 @@ from app.services.ui_automation.playwright_cli_session import (
     join_explore_url,
     normalize_ref,
 )
-from app.services.ui_automation.ui_node_script import (
-    _CAPTCHA_QUERY_PROMPT,
-    actions_to_node_script,
+from app.services.ui_automation.ui_lexicon import (
+    CAPTCHA as _CAPTCHA,
+    CAPTCHA_QUERY_PROMPT as _CAPTCHA_QUERY_PROMPT,
+    CAPTCHA_REFRESH as _CAPTCHA_REFRESH,
+    PASS_FIELD as _PASS_FIELD,
+    USER_FIELD as _USER_FIELD,
 )
+from app.services.ui_automation.ui_node_script import actions_to_node_script
 from app.services.ui_automation.ui_runner import render_template
 from app.user_messages import CAPTCHA_INVALID
 
 log = logging.getLogger(__name__)
 
-_CAPTCHA = re.compile(r"验证码|captcha|verify[\s_-]?code|vcode", re.I)
 _DEFAULT_MAX_STEPS = 25
 REPEATED_MIDSCENE_NOOP = "repeated_midscene_noop"
 CAPTCHA_READ_FINGERPRINT = "midscene::captcha-read"
@@ -36,7 +40,6 @@ PROBLEM_REACT_NUDGE = (
     "页面已出现问题/校验提示。不要 assert 该提示。"
     "请根据提示与空控件选择纠偏下一步（常见：fill 空必填；否则换控件/关错态后继续），再推进 goal。"
 )
-_CAPTCHA_REFRESH = re.compile(r"换一张|刷新验证码|刷新|reload.*captcha|refresh.*captcha", re.I)
 _CAPTCHA_ERROR = re.compile(
     r"(?:验证码|captcha|verify[\s_-]?code).{0,24}(?:错误|失败|过期|无效|invalid|incorrect|expired|wrong)|"
     r"(?:invalid|incorrect|expired|wrong).{0,24}(?:captcha|verify[\s_-]?code|code)",
@@ -61,10 +64,6 @@ _SNAP_NAMED = re.compile(
     r'-\s+(\w+)\s+"([^"]+)"[^\n]*\[ref=(e\d+)\]',
     re.I,
 )
-
-
-_USER_FIELD = re.compile(r"账号|用户名|username|user\s*name", re.I)
-_PASS_FIELD = re.compile(r"密码|password|passwd", re.I)
 _DIALOG_LINE = re.compile(r'^\s*-\s+dialog\b', re.I)
 _FIELD_ROLES = frozenset({"textbox", "input", "searchbox", "combobox"})
 
@@ -76,18 +75,42 @@ def _decision_blob(decision: dict[str, Any]) -> str:
     )
 
 
+def _decision_field_blob(decision: dict[str, Any]) -> str:
+    """Field identity only — exclude reason (often mentions 验证码 while filling password)."""
+    return " ".join(
+        str(decision.get(k) or "")
+        for k in ("selector", "placeholder", "name", "locate", "prompt")
+    )
+
+
+def _fields_look_like_captcha(fields: str) -> bool:
+    return bool(_CAPTCHA.search(fields) or _CAPTCHA_PLACEHOLDER.search(fields))
+
+
 def _is_captcha_decision(decision: dict[str, Any]) -> bool:
-    return bool(_CAPTCHA.search(_decision_blob(decision)))
+    """True only when the target field looks like captcha — not when reason mentions it."""
+    fields = _decision_field_blob(decision)
+    if not fields.strip():
+        return False
+    if _PASS_FIELD.search(fields) or _USER_FIELD.search(fields):
+        return False
+    return _fields_look_like_captcha(fields)
 
 
 def fill_field_kind(decision: dict[str, Any]) -> str:
-    """username | password | captcha | empty. Password checked before username."""
-    blob = _decision_blob(decision)
-    if _CAPTCHA.search(blob):
-        return "captcha"
-    if _PASS_FIELD.search(blob):
+    """username | password | captcha | empty. Field labels beat reason text."""
+    fields = _decision_field_blob(decision)
+    if _PASS_FIELD.search(fields):
         return "password"
-    if _USER_FIELD.search(blob):
+    if _USER_FIELD.search(fields):
+        return "username"
+    if _fields_look_like_captcha(fields):
+        return "captcha"
+    # Fallback: reason may still hint field type when name/placeholder missing
+    reason = str(decision.get("reason") or "")
+    if _PASS_FIELD.search(reason):
+        return "password"
+    if _USER_FIELD.search(reason):
         return "username"
     return ""
 
@@ -129,19 +152,27 @@ def format_snapshot_action_candidates(snapshot: str, *, limit: int = 24) -> str:
         if c.get("kind") != "control":
             continue
         role = str(c.get("role") or "")
-        if role not in ("textbox", "input", "searchbox", "combobox", "button"):
+        if role not in ("textbox", "input", "searchbox", "combobox", "button", "link"):
             continue
         name = str(c.get("name") or "").strip()
         ref = str(c.get("ref") or "").strip()
         if not ref:
             continue
         label = f'{role} "{name}"' if name else role
-        lines.append(f"- {label} [ref={ref}]")
+        hint = ""
+        if name and role in ("button", "link", "textbox", "searchbox", "combobox"):
+            hint = f' 建议locator=role={role}[name="{name}"]'
+        elif name and role == "input":
+            hint = f' 建议locator=role=textbox[name="{name}"]'
+        lines.append(f"- {label} [ref={ref}]{hint}")
         if len(lines) >= limit:
             break
     if not lines:
         return ""
-    return "候选控件（必须从中选 selector/ref 行动，勿编造）:\n" + "\n".join(lines)
+    return (
+        "候选控件（优先用 ref 操作；有建议locator 时可同时写入 role/name，勿编造）:\n"
+        + "\n".join(lines)
+    )
 
 
 def _clear_then_fill(cli: PlaywrightCliSession, target: str, text: str) -> None:
@@ -226,7 +257,7 @@ def midscene_noop_fingerprint(decision: dict[str, Any]) -> str:
     if _is_captcha_decision(decision) or _CAPTCHA.search(prompt):
         return CAPTCHA_READ_FINGERPRINT
     action = str(decision.get("action") or "click").strip() or "click"
-    return f"midscene::{action}::{prompt}"
+    return f"{driver}::{action}::{prompt}"
 
 
 def _midscene_cdp_action(decision: dict[str, Any]) -> str:
@@ -240,10 +271,13 @@ def _midscene_cdp_action(decision: dict[str, Any]) -> str:
 
 
 def trace_has_midscene_fingerprint(trace: list[dict[str, Any]], fingerprint: str) -> bool:
+    """True when an *ok* prior step already covered this fingerprint (failures must not block retry)."""
     if not fingerprint:
         return False
     for item in trace or []:
         if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "ok").lower() not in ("ok", "passed", ""):
             continue
         if fingerprint == CAPTCHA_READ_FINGERPRINT and (
             item.get("captcha")
@@ -252,7 +286,8 @@ def trace_has_midscene_fingerprint(trace: list[dict[str, Any]], fingerprint: str
             or midscene_noop_fingerprint(item) == CAPTCHA_READ_FINGERPRINT
         ):
             return True
-        if str(item.get("driver") or "").lower() != "midscene":
+        driver = str(item.get("driver") or "").lower()
+        if driver != "midscene":
             continue
         if midscene_noop_fingerprint(item) == fingerprint:
             return True
@@ -588,8 +623,12 @@ def retry_captcha_after_failure(
     midscene_model_config: dict[str, str] | None,
     on_log: Callable[[str], None] | None = None,
     snapshot: str = "",
+    agent_driver: str = "midscene",
+    base_url: str = "",
+    current_url: str = "",
+    ctx: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Refresh captcha image (if found) then Midscene read + CLI fill. Returns trace rows."""
+    """Refresh captcha image (if found) then re-read+fill on the same page. Returns trace rows."""
 
     def _log(msg: str) -> None:
         if on_log:
@@ -667,14 +706,34 @@ def _page_path(url: str) -> str:
         return "/"
 
 
+# Unquoted / partially named snapshot lines, e.g. `- button [ref=e23]: 新建`
+_SNAP_REF_LINE = re.compile(
+    r"^\s*-\s+(\w+)\b(.*)$",
+    re.I,
+)
+_SNAP_REF_TOKEN = re.compile(r"\[ref=(e\d+)\]", re.I)
+_SNAP_QUOTED_NAME = re.compile(r"\"([^\"]+)\"")
+_SNAP_AFTER_COLON = re.compile(r":\s*(.+)$")
+_SNAP_CHILD_TEXT = re.compile(r'^\s+-\s+text:\s+"?([^"\n]+)"?\s*$', re.I)
+_INTERACTIVE_ROLES = frozenset(
+    {"button", "link", "textbox", "searchbox", "combobox", "checkbox", "menuitem", "tab"}
+)
+
+
 def locator_fields_from_snapshot(snap: str, ref: str) -> dict[str, str]:
-    """Parse role + accessible name for a snapshot ref (e23 → button/登录)."""
+    """Parse role + accessible name for a snapshot ref (e23 → button/登录).
+
+    Prefer quoted ``role "name" [ref=…]``. Fallbacks: unquoted trailing text on the
+    same line, child ``text:`` lines, or a named interactive parent above the ref.
+    """
     from app.services.ui_automation.ui_runner import sanitize_accessible_name
 
     try:
         want = normalize_ref(ref)
     except ValueError:
         return {}
+
+    # Fast path: classic named pattern
     for m in _SNAP_NAMED.finditer(snap or ""):
         role, name, found = m.group(1), m.group(2), m.group(3)
         if found.lower() != want:
@@ -684,7 +743,190 @@ def locator_fields_from_snapshot(snap: str, ref: str) -> dict[str, str]:
         if not role or role == "generic" or not name:
             continue
         return {"role": role, "name": name}
+
+    lines = str(snap or "").splitlines()
+    target_i = -1
+    target_role = ""
+    target_name = ""
+    # (indent, role, name, ref) for ancestor walk
+    stack: list[tuple[int, str, str, str]] = []
+    parsed: list[tuple[int, str, str, str, int]] = []  # indent, role, name, ref, line_i
+
+    for i, line in enumerate(lines):
+        indent = len(line) - len(line.lstrip(" "))
+        m = _SNAP_NAMED.search(line)
+        if m:
+            role = (m.group(1) or "").strip().lower()
+            name = sanitize_accessible_name((m.group(2) or "").strip())
+            found = (m.group(3) or "").strip().lower()
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            stack.append((indent, role, name, found))
+            parsed.append((indent, role, name, found, i))
+            if found == want:
+                target_i = i
+                target_role, target_name = role, name
+            continue
+        m2 = _SNAP_REF_LINE.match(line)
+        if not m2:
+            continue
+        role = (m2.group(1) or "").strip().lower()
+        rest = m2.group(2) or ""
+        ref_m = _SNAP_REF_TOKEN.search(rest)
+        if not ref_m:
+            continue
+        found = ref_m.group(1).lower()
+        quoted_m = _SNAP_QUOTED_NAME.search(rest)
+        quoted = (quoted_m.group(1) if quoted_m else "").strip()
+        colon_m = _SNAP_AFTER_COLON.search(rest)
+        after = (colon_m.group(1) if colon_m else "").strip().strip("\"'")
+        # Bare token between role and [ref=…] (exclude other [attrs])
+        before_ref = rest[: ref_m.start()].strip()
+        bare = ""
+        if before_ref and not quoted:
+            bare = re.sub(r"\[[^\]]*\]", "", before_ref).strip().strip("\"'")
+        name = sanitize_accessible_name(quoted or after or bare)
+        if name and (name.startswith("[") or "cursor=" in name):
+            name = sanitize_accessible_name(after or "")
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        stack.append((indent, role, name, found))
+        parsed.append((indent, role, name, found, i))
+        if found == want:
+            target_i = i
+            target_role, target_name = role, name
+
+    if target_i < 0:
+        return {}
+
+    if target_role and target_role != "generic" and target_name:
+        return {"role": target_role, "name": target_name}
+
+    # Child text: under the target line until next sibling/ancestor
+    target_indent = len(lines[target_i]) - len(lines[target_i].lstrip(" "))
+    for j in range(target_i + 1, min(target_i + 8, len(lines))):
+        ln = lines[j]
+        ind = len(ln) - len(ln.lstrip(" "))
+        if ind <= target_indent:
+            break
+        tm = _SNAP_CHILD_TEXT.match(ln)
+        if tm:
+            child = sanitize_accessible_name((tm.group(1) or "").strip())
+            if child:
+                role = target_role if target_role and target_role != "generic" else "button"
+                return {"role": role, "name": child}
+
+    # Named interactive ancestor from stack at match time — rebuild from parsed
+    ancestors = [p for p in parsed if p[4] < target_i]
+    for indent, role, name, _found, _li in reversed(ancestors):
+        if indent >= target_indent:
+            continue
+        if role in _INTERACTIVE_ROLES and name:
+            return {"role": role, "name": name}
+        if indent < target_indent and name and role != "generic":
+            return {"role": role, "name": name}
+
+    if target_name and target_role and target_role != "generic":
+        return {"role": target_role, "name": target_name}
+    if target_name:
+        return {"role": target_role or "button", "name": target_name}
     return {}
+
+
+def _fields_from_dom_attrs(attrs: dict[str, str]) -> dict[str, str]:
+    """Map extract_locator_attrs output into decision/codegen fields + optional cli_locator."""
+    from app.services.ui_automation.ui_runner import sanitize_accessible_name
+
+    if not attrs:
+        return {}
+    out: dict[str, str] = {}
+    testid = str(attrs.get("testid") or "").strip()
+    placeholder = str(attrs.get("placeholder") or "").strip()
+    role = str(attrs.get("role") or "").strip().lower()
+    name = sanitize_accessible_name(
+        str(attrs.get("name") or attrs.get("aria") or attrs.get("title") or "").strip()
+    )
+    if testid:
+        out["selector"] = f"testid={testid}"
+        out["cli_locator"] = f"page.getByTestId({json.dumps(testid, ensure_ascii=False)})"
+        return out
+    if placeholder:
+        out["placeholder"] = placeholder
+        out["cli_locator"] = (
+            f"page.getByPlaceholder({json.dumps(placeholder, ensure_ascii=False)})"
+        )
+        return out
+    if role and role != "generic" and name:
+        out["role"] = role
+        out["name"] = name
+        out["cli_locator"] = (
+            f"page.getByRole({json.dumps(role, ensure_ascii=False)}, "
+            f"{{ name: {json.dumps(name, ensure_ascii=False)} }})"
+        )
+        return out
+    if name:
+        out["name"] = name
+        out["role"] = role if role and role != "generic" else "button"
+        out["cli_locator"] = (
+            f"page.getByRole({json.dumps(out['role'], ensure_ascii=False)}, "
+            f"{{ name: {json.dumps(name, ensure_ascii=False)} }})"
+        )
+    return out
+
+
+def recover_durable_locator(
+    cli: PlaywrightCliSession,
+    ref: str,
+    decision: dict[str, Any],
+) -> str:
+    """After click/fill on a snapshot ref, recover a durable page.* locator.
+
+    Order: generate-locator → live DOM attrs (eval) → snapshot role/name parse.
+    Mutates ``decision`` with role/name/placeholder/selector when found.
+    Returns usable locator expr (may be empty).
+    """
+    locator_expr = ""
+    try:
+        locator_expr = _usable_locator_expr(cli.generate_locator(ref))
+    except Exception as loc_ex:  # noqa: BLE001
+        log.info("generate-locator failed: %s", loc_ex)
+        locator_expr = ""
+
+    if not locator_expr:
+        try:
+            fields = _fields_from_dom_attrs(cli.extract_locator_attrs(ref))
+        except Exception as ex:  # noqa: BLE001
+            log.info("extract_locator_attrs failed: %s", ex)
+            fields = {}
+        for key, val in fields.items():
+            if key == "cli_locator":
+                locator_expr = _usable_locator_expr(str(val))
+                continue
+            if val and not decision.get(key):
+                decision[key] = val
+        if not locator_expr and fields.get("cli_locator"):
+            locator_expr = _usable_locator_expr(str(fields["cli_locator"]))
+
+    if not locator_expr and not (
+        decision.get("role") and decision.get("name")
+    ) and not decision.get("placeholder"):
+        try:
+            snap_fields = locator_fields_from_snapshot(cli.snapshot(), ref)
+        except Exception:  # noqa: BLE001
+            snap_fields = {}
+        for key, val in snap_fields.items():
+            if val and not decision.get(key):
+                decision[key] = val
+        role = str(decision.get("role") or "").strip()
+        name = str(decision.get("name") or "").strip()
+        if role and name:
+            locator_expr = (
+                f"page.getByRole({json.dumps(role, ensure_ascii=False)}, "
+                f"{{ name: {json.dumps(name, ensure_ascii=False)} }})"
+            )
+            locator_expr = _usable_locator_expr(locator_expr)
+
+    return locator_expr
 
 
 def _usable_locator_expr(expr: str) -> str:
@@ -730,6 +972,110 @@ def _selector_from_locator_expr(expr: str) -> dict[str, str]:
     return out
 
 
+def _decision_has_durable_locator(
+    decision: dict[str, Any],
+    *,
+    locator_expr: str = "",
+) -> bool:
+    """True when explore recovered a non-snapshot-ref Playwright locator."""
+    if _usable_locator_expr(locator_expr):
+        return True
+    if decision.get("placeholder"):
+        return True
+    if decision.get("role") and decision.get("name"):
+        return True
+    sel = str(decision.get("selector") or "").strip()
+    if sel and not is_snapshot_ref_locator(sel):
+        return True
+    cli = str(decision.get("cli_locator") or "").strip()
+    if cli and not is_snapshot_ref_locator(cli):
+        return True
+    return False
+
+
+def _midscene_locate_hint(decision: dict[str, Any], *, action: str) -> str:
+    from app.services.ui_automation.ui_midscene_locate import midscene_locate_hint
+
+    return midscene_locate_hint(decision, action=action)
+
+
+def _demote_agent_driver(decision: dict[str, Any]) -> None:
+    """Clear midscene driver tags when Playwright can own the step."""
+    decision["driver"] = "playwright"
+    decision.pop("_locator_fallback_midscene", None)
+
+
+def _apply_named_control_as_playwright(
+    decision: dict[str, Any],
+    *,
+    action: str,
+    hint: str,
+) -> bool:
+    """If hint is a stable accessible name, bind role/name and demote midscene.
+
+    Returns True when the step should stay Playwright (no agent promotion).
+    """
+    from app.services.ui_automation.ui_midscene_locate import is_named_control_hint
+
+    act = (action or "click").strip().lower()
+    if act not in ("click", "tap", "ai_tap"):
+        return False
+    if not is_named_control_hint(hint, action="click"):
+        return False
+    decision["role"] = str(decision.get("role") or "").strip() or "button"
+    decision["name"] = hint
+    decision["locate"] = hint
+    decision["prompt"] = hint
+    _demote_agent_driver(decision)
+    return True
+
+
+def _promote_to_agent_if_no_locator(
+    decision: dict[str, Any],
+    *,
+    action: str,
+    locator_expr: str = "",
+    agent_driver: str = "midscene",
+) -> bool:
+    """Mark step as Midscene when durable Playwright locator is missing.
+
+    Returns True when promoted. Does not re-run vision — explore already acted via
+    ref/selector; this only tags the trace for codegen. Skips captcha fill.
+    Named control hints (登录 / 确 定 / …) stay Playwright via role+name.
+    """
+    if _is_captcha_decision(decision):
+        return False
+    current = str(decision.get("driver") or "").lower()
+    if _decision_has_durable_locator(decision, locator_expr=locator_expr):
+        if current == "midscene":
+            _demote_agent_driver(decision)
+        return False
+    hint = _midscene_locate_hint(decision, action=action)
+    if _apply_named_control_as_playwright(decision, action=action, hint=hint):
+        return False
+    if current == "midscene":
+        decision["locate"] = hint
+        decision["prompt"] = hint
+        return False
+    decision["driver"] = "midscene"
+    decision["locate"] = hint
+    decision["prompt"] = hint
+    decision["_locator_fallback_midscene"] = True
+    return True
+
+
+def _promote_to_midscene_if_no_locator(
+    decision: dict[str, Any],
+    *,
+    action: str,
+    locator_expr: str = "",
+) -> bool:
+    """Backward-compatible alias → Midscene promote."""
+    return _promote_to_agent_if_no_locator(
+        decision, action=action, locator_expr=locator_expr, agent_driver="midscene"
+    )
+
+
 def _action_from_decision(
     decision: dict[str, Any],
     *,
@@ -772,6 +1118,20 @@ def _action_from_decision(
         row["cli_locator"] = usable
     elif decision.get("selector") and not is_snapshot_ref_locator(str(decision.get("selector"))):
         row["selector"] = decision["selector"]
+    elif row.get("role") and row.get("name") and not row.get("cli_locator"):
+        role, name = str(row["role"]), str(row["name"])
+        row["cli_locator"] = (
+            f"page.getByRole({json.dumps(role, ensure_ascii=False)}, "
+            f"{{ name: {json.dumps(name, ensure_ascii=False)} }})"
+        )
+        row["selector"] = row["cli_locator"]
+    elif row.get("placeholder") and not row.get("cli_locator"):
+        ph = str(row["placeholder"])
+        row["cli_locator"] = f"page.getByPlaceholder({json.dumps(ph, ensure_ascii=False)})"
+        row["selector"] = row["cli_locator"]
+    # Never persist snapshot refs on the action row
+    if is_snapshot_ref_locator(str(row.get("selector") or "")):
+        row.pop("selector", None)
     if decision.get("value") is not None and kind in ("fill", "fill_captcha", "goto", "press"):
         row["value"] = decision["value"]
     if kind == "fill_captcha":
@@ -825,17 +1185,9 @@ def _execute_captcha_midscene_read(
     locator_expr = ""
     try:
         if is_element_ref(target):
-            locator_expr = _usable_locator_expr(cli.generate_locator(normalize_ref(target)))
-            if not locator_expr:
-                try:
-                    fields = locator_fields_from_snapshot(cli.snapshot(), target)
-                except Exception:  # noqa: BLE001
-                    fields = {}
-                for key, val in fields.items():
-                    if val and not decision.get(key):
-                        decision[key] = val
+            locator_expr = recover_durable_locator(cli, normalize_ref(target), decision)
     except Exception as loc_ex:  # noqa: BLE001
-        log.info("generate-locator after captcha fill failed: %s", loc_ex)
+        log.info("durable locator after captcha fill failed: %s", loc_ex)
 
     mid_row: dict[str, Any] = {
         "kind": "ai_query",
@@ -955,6 +1307,7 @@ def apply_cli_decision(
     url: str,
     on_log: Callable[[str], None] | None = None,
     midscene_model_config: dict[str, str] | None = None,
+    agent_driver: str = "midscene",
 ) -> tuple[list[dict[str, Any]], str]:
     """Execute one LLM decision via playwright-cli. Returns (trace rows, updated url)."""
 
@@ -966,6 +1319,9 @@ def apply_cli_decision(
                 pass
 
     decision = dict(decision)
+    agent_driver = (agent_driver or "midscene").strip().lower()
+    if agent_driver != "midscene":
+        agent_driver = "midscene"
     action_pre = str(decision.get("action") or "done").strip()
     # Enrich ref → name from live snapshot before field-kind / bind (e10 alone is ambiguous).
     if action_pre == "fill":
@@ -983,8 +1339,10 @@ def apply_cli_decision(
     driver = str(decision.get("driver") or "playwright").strip().lower() or "playwright"
     rows: list[dict[str, Any]] = []
 
-    # Midscene: captcha recipe (aiQuery+fill) or generic aiTap/aiInput/aiQuery over CDP.
-    if driver == "midscene":
+    if driver == "midscene" or driver == "e2e":
+        if driver == "e2e":
+            decision = {**decision, "driver": "midscene"}
+            driver = "midscene"
         fp = midscene_noop_fingerprint(decision)
         if fp and decision.get("_trace_has_same"):
             _log(f"跳过重复 midscene 步: {decision.get('prompt') or decision.get('locate')}")
@@ -1043,6 +1401,19 @@ def apply_cli_decision(
         rows.append(row)
         return rows, url
 
+    # Captcha fill before render_template: value may be {{captcha}} which is not in ctx.
+    if action == "fill" and _is_captcha_decision(decision):
+        if getattr(cli, "cdp_endpoint", None) and midscene_model_config:
+            return (
+                _execute_captcha_midscene_read(
+                    cli,
+                    {**decision, "driver": "midscene"},
+                    model_config=midscene_model_config,
+                    on_log=on_log,
+                ),
+                url,
+            )
+
     sel = decision.get("selector")
     val = decision.get("value")
     if isinstance(sel, str) and "{{" in sel:
@@ -1082,26 +1453,8 @@ def apply_cli_decision(
                 cli.click(ref)
             else:
                 if _is_captcha_decision(decision):
-                    # Prefer live Midscene read + fill when CDP is available
-                    if getattr(cli, "cdp_endpoint", None) and midscene_model_config:
-                        return (
-                            _execute_captcha_midscene_read(
-                                cli,
-                                {**decision, "driver": "midscene"},
-                                model_config=midscene_model_config,
-                                on_log=on_log,
-                            ),
-                            url,
-                        )
-                    locator_expr = _usable_locator_expr(cli.generate_locator(ref))
-                    if not locator_expr:
-                        try:
-                            fields = locator_fields_from_snapshot(cli.snapshot(), ref)
-                        except Exception:  # noqa: BLE001
-                            fields = {}
-                        for key, val in fields.items():
-                            if val and not decision.get(key):
-                                decision[key] = val
+                    # Should have been handled above; record locator for codegen only.
+                    locator_expr = recover_durable_locator(cli, ref, decision)
                     row = _action_from_decision(
                         decision,
                         locator_expr=locator_expr,
@@ -1111,23 +1464,11 @@ def apply_cli_decision(
                     rows.append(row)
                     _log(
                         format_cli_action_log("fill", decision, locator=locator_expr, ctx=ctx)
-                        + " · 验证码框已记录 locator（无 CDP/Midscene，读图留给脚本）"
+                        + " · 验证码框已记录 locator（无 CDP/模型，读图留给脚本）"
                     )
                     return rows, url
                 _clear_then_fill(cli, ref, str(val or ""))
-            try:
-                locator_expr = _usable_locator_expr(cli.generate_locator(ref))
-            except Exception as loc_ex:  # noqa: BLE001
-                log.info("generate-locator failed: %s", loc_ex)
-                locator_expr = ""
-            if not locator_expr:
-                try:
-                    fields = locator_fields_from_snapshot(cli.snapshot(), ref)
-                except Exception:  # noqa: BLE001
-                    fields = {}
-                for key, val in fields.items():
-                    if val and not decision.get(key):
-                        decision[key] = val
+            locator_expr = recover_durable_locator(cli, ref, decision)
         else:
             if action == "click":
                 cli.click(target)
@@ -1145,12 +1486,40 @@ def apply_cli_decision(
                 decision["placeholder"] = ph
             if not locator_expr and target.startswith("label="):
                 decision["name"] = target.split("=", 1)[1].strip().strip("\"'")
+                decision["role"] = decision.get("role") or "textbox"
             if not locator_expr and target.startswith("role="):
                 decision["selector"] = target
+        promoted = _promote_to_agent_if_no_locator(
+            decision,
+            action=action,
+            locator_expr=locator_expr,
+            agent_driver=agent_driver,
+        )
         row = _action_from_decision(decision, locator_expr=locator_expr)
         row["status"] = "ok"
+        if promoted:
+            row["driver"] = agent_driver
+            row["locate"] = decision.get("locate") or row.get("locate")
+            row["prompt"] = decision.get("prompt") or row.get("prompt")
+            row["locator_fallback_midscene"] = True
+        elif _decision_has_durable_locator(decision, locator_expr=locator_expr) or (
+            decision.get("role") and decision.get("name")
+        ):
+            row["driver"] = "playwright"
+            if decision.get("role"):
+                row["role"] = decision.get("role")
+            if decision.get("name"):
+                row["name"] = decision.get("name")
+            if decision.get("locate"):
+                row["locate"] = decision.get("locate")
         rows.append(row)
-        _log(format_cli_action_log(action, decision, locator=locator_expr, ctx=ctx))
+        if promoted:
+            suffix = " · 无稳定 locator，脚本改用 Midscene"
+        else:
+            suffix = ""
+        _log(
+            format_cli_action_log(action, decision, locator=locator_expr, ctx=ctx) + suffix
+        )
         return rows, url
 
     if action == "press":
@@ -1204,11 +1573,12 @@ def run_cli_explore_loop(
     on_screenshot: Callable[[bytes, dict[str, Any]], str | None] | None = None,
     session: PlaywrightCliSession | None = None,
     midscene_model_config: dict[str, str] | None = None,
+    agent_driver: str = "midscene",
     storage_state: dict[str, Any] | str | None = None,
     extra_http_headers: dict[str, str] | None = None,
     local_storage: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Explore via LangGraph (prompt decide + playwright-cli + Midscene captcha query)."""
+    """Explore via LangGraph (prompt decide + playwright-cli + Midscene agent steps)."""
     from app.services.ui_automation.ui_explore_graph import run_ui_explore_graph
 
     return run_ui_explore_graph(
@@ -1226,6 +1596,7 @@ def run_cli_explore_loop(
         on_screenshot=on_screenshot,
         session=session,
         midscene_model_config=midscene_model_config,
+        agent_driver=agent_driver,
         storage_state=storage_state,
         extra_http_headers=extra_http_headers,
         local_storage=local_storage,
@@ -1254,9 +1625,13 @@ def actions_from_cli_trace(trace: list[dict[str, Any]], *, start_path: str = "/"
         if item.get("cli_locator") and not item.get("placeholder") and not item.get("role"):
             # Keep cli_locator as locate hint; actions_to_node_script uses placeholder/role/selector
             pass
-        if item.get("driver") == "midscene" and kind in ("click", "tap"):
-            row["kind"] = "click"
-            row["locate"] = item.get("locate") or item.get("prompt") or "按钮"
+        if item.get("driver") in ("midscene", "e2e"):  # legacy trace: e2e → midscene codegen path
+            cli = str(item.get("cli_locator") or "").strip()
+            if cli or (item.get("role") and item.get("name")):
+                row["driver"] = "playwright"
+            elif kind in ("click", "tap"):
+                row["kind"] = "click"
+                row["locate"] = item.get("locate") or item.get("prompt") or "按钮"
         actions.append(row)
     if not any(a.get("kind") == "goto" for a in actions):
         actions.insert(0, {"kind": "goto", "path": start_path or "/"})

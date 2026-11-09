@@ -6,20 +6,27 @@ import json
 import re
 from typing import Any
 
+from app.services.ui_automation.ui_lexicon import (
+    AUTH_PATH_SEG as _AUTH_PATH_SEG,
+    CAPTCHA as _CAPTCHA,
+    CAPTCHA_QUERY_PROMPT as _CAPTCHA_QUERY_HINT,
+    CAPTCHA_REFRESH as _CAPTCHA_REFRESH,
+    LOGIN_BTN as _LOGIN_BTN,
+    PASS_FIELD as _PASS_FIELD,
+    USER_FIELD as _USER_FIELD,
+    norm_ws as _norm_ws,
+    path_is_auth as _path_is_auth,
+)
+
 _HASH_CLASS = re.compile(r"\.(?:css|sc|jsx|emotion)-[a-zA-Z0-9_-]+")
 _DEEP_XPATH = re.compile(r"xpath=", re.I)
-_CAPTCHA = re.compile(r"验证码|captcha|verify[\s_-]?code|vcode", re.I)
 _CANVAS = re.compile(r"canvas|webgl|图表|chart", re.I)
 _SHADOW = re.compile(r"shadow|iframe", re.I)
 _TESTID = re.compile(r"data-testid|getByTestId|\[data-testid", re.I)
 _ROLE = re.compile(r"getByRole|role=", re.I)
 _PLACEHOLDER = re.compile(r"getByPlaceholder|placeholder", re.I)
-_USER_FIELD = re.compile(r"账号|用户名|username|user\s*name", re.I)
-_PASS_FIELD = re.compile(r"密码|password|passwd", re.I)
-_CAPTCHA_REFRESH = re.compile(r"换一张|刷新验证码|refresh.*captcha", re.I)
-_LOGIN_BTN = re.compile(r"登录|login|sign\s*in", re.I)
-_BIZ_ANCHOR = re.compile(
-    r"新建|新增|创建|项目管理|需求|列表|搜索|查询|编辑|删除|保存|提交|确定|详情|查看",
+_LOCATOR_NAME = re.compile(
+    r"""name\s*[:=]\s*['"]([^'"]+)['"]|name\s*=\s*"([^"]+)"|name\s*=\s*'([^']+)'""",
     re.I,
 )
 
@@ -520,13 +527,35 @@ def _is_captcha_refresh_click(item: dict[str, Any]) -> bool:
     return bool(_CAPTCHA_REFRESH.search(_trace_label_blob(item)))
 
 
+def _control_visible_names(item: dict[str, Any]) -> list[str]:
+    """Control identity labels only — never reason/prompt prose."""
+    names: list[str] = []
+    for key in ("name",):
+        val = _str(item.get(key))
+        if val:
+            names.append(val)
+    for key in ("cli_locator", "selector"):
+        loc = _str(item.get(key))
+        if not loc:
+            continue
+        m = _LOCATOR_NAME.search(loc)
+        if m:
+            picked = next((g for g in m.groups() if g), "")
+            if picked:
+                names.append(picked)
+    return names
+
+
 def _is_login_click(item: dict[str, Any]) -> bool:
     kind = _str(item.get("kind") or item.get("action"))
     if kind not in ("click", "tap"):
         return False
     if _is_captcha_refresh_click(item):
         return False
-    return bool(_LOGIN_BTN.search(_trace_label_blob(item)))
+    for name in _control_visible_names(item):
+        if _LOGIN_BTN.search(_norm_ws(name)):
+            return True
+    return False
 
 
 def _is_captcha_fill_item(item: dict[str, Any]) -> bool:
@@ -549,22 +578,41 @@ def _is_auth_credential_fill(item: dict[str, Any]) -> bool:
     return bool(_USER_FIELD.search(blob) or _PASS_FIELD.search(blob))
 
 
+def _boundary_by_path_leave(collapsed: list[dict[str, Any]], *, after: int = -1) -> int:
+    """Inclusive end of auth segment: index before first non-auth path after auth path."""
+    saw_auth_path = False
+    for i, it in enumerate(collapsed):
+        path = _str(it.get("path"))
+        if not path:
+            continue
+        if _path_is_auth(path):
+            saw_auth_path = True
+            continue
+        if saw_auth_path and i > after and i > 0:
+            return i - 1
+    return -1
+
+
 def _login_boundary_index(collapsed: list[dict[str, Any]]) -> int:
     """Inclusive end index of the auth/login segment, or -1 if none / no post-login tail.
 
-    Prefer an explicit login click; otherwise captcha or username/password fills
-    when there are subsequent non-auth steps.
+    Prefer the first explicit login control click; else path leaving auth; else
+    last credential/captcha fill when non-auth steps follow.
     """
     if not collapsed:
         return -1
-    last_login = max((i for i, it in enumerate(collapsed) if _is_login_click(it)), default=-1)
-    if last_login >= 0:
-        return last_login if last_login < len(collapsed) - 1 else -1
+    for i, it in enumerate(collapsed):
+        if _is_login_click(it) and i < len(collapsed) - 1:
+            return i
 
     last_auth = max(
         (i for i, it in enumerate(collapsed) if _is_auth_credential_fill(it)),
         default=-1,
     )
+    leave = _boundary_by_path_leave(collapsed, after=last_auth)
+    if leave >= 0 and leave < len(collapsed) - 1:
+        return leave
+
     if last_auth < 0 or last_auth >= len(collapsed) - 1:
         return -1
     for j in range(last_auth + 1, len(collapsed)):
@@ -590,7 +638,7 @@ def _collapse_trace_for_bind(trace: list[dict[str, Any]] | None) -> list[dict[st
     """Collapse explore noise into a codegen-friendly path.
 
     Drops captcha-refresh retries, repeated midscene noops, duplicate field fills
-    (last wins), and repeated login clicks (keep last before post-login tail).
+    (last wins), and repeated login clicks (keep first auth-segment login).
     """
     filtered: list[dict[str, Any]] = []
     seen_mid: set[str] = set()
@@ -616,9 +664,9 @@ def _collapse_trace_for_bind(trace: list[dict[str, Any]] | None) -> list[dict[st
     if not filtered:
         return []
 
-    last_login = max((i for i, it in enumerate(filtered) if _is_login_click(it)), default=-1)
+    first_login = next((i for i, it in enumerate(filtered) if _is_login_click(it)), -1)
     last_captcha = max((i for i, it in enumerate(filtered) if _is_captcha_fill_item(it)), default=-1)
-    auth_end = max(last_login, last_captcha)
+    auth_end = max(first_login, last_captcha)
 
     head: list[dict[str, Any]] = []
     fills: dict[str, dict[str, Any]] = {}
@@ -648,7 +696,9 @@ def _collapse_trace_for_bind(trace: list[dict[str, Any]] | None) -> list[dict[st
             captcha_item = item
             continue
         if _is_login_click(item):
-            login_item = item
+            # Keep the first login control in the auth segment only.
+            if login_item is None:
+                login_item = item
             continue
         if kind in ("fill", "input"):
             key = _fill_field_key(item)
@@ -684,6 +734,33 @@ def _trace_action_kind(item: dict[str, Any]) -> str:
     return kind
 
 
+def _is_durable_step_locator(step: dict[str, Any], *, kind: str = "") -> bool:
+    """True when the step has a non-snapshot-ref locator (or midscene/goto/captcha)."""
+    from app.services.ui_automation.playwright_cli_session import is_snapshot_ref_locator
+
+    action = kind or _str(step.get("action"))
+    if action == "goto" or action.startswith("assert"):
+        return True
+    if step.get("captcha") or action == "fill_captcha":
+        return True
+    driver = _str(step.get("driver")).lower() or "playwright"
+    if driver == "midscene" and (step.get("prompt") or step.get("locate")):
+        return True
+    cli = _str(step.get("cli_locator"))
+    if cli and not is_snapshot_ref_locator(cli):
+        return True
+    if step.get("placeholder") or step.get("name"):
+        return True
+    if step.get("role") and step.get("name"):
+        return True
+    sel = _str(step.get("selector"))
+    if not sel or sel.startswith("xpath="):
+        return False
+    if is_snapshot_ref_locator(sel):
+        return False
+    return True
+
+
 def _apply_trace_to_step(step: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
     out = dict(step)
     kind = _trace_action_kind(item)
@@ -705,9 +782,25 @@ def _apply_trace_to_step(step: dict[str, Any], item: dict[str, Any]) -> dict[str
     ):
         if item.get(key) is not None and _str(item.get(key)):
             out[key] = item[key]
+    # Never keep a live snapshot ref as the saved selector when we recovered fields
+    from app.services.ui_automation.playwright_cli_session import is_snapshot_ref_locator
+
+    if is_snapshot_ref_locator(_str(out.get("selector"))) and (
+        out.get("cli_locator") or out.get("role") or out.get("placeholder") or out.get("name")
+    ):
+        if out.get("cli_locator"):
+            out["selector"] = out["cli_locator"]
+        elif out.get("placeholder"):
+            out["selector"] = f"placeholder={out['placeholder']}"
+        elif out.get("role") and out.get("name"):
+            out["selector"] = f"role={out['role']}[name=\"{out['name']}\"]"
     target = (
         _str(item.get("cli_locator"))
-        or _str(item.get("selector"))
+        or (
+            _str(out.get("selector"))
+            if not is_snapshot_ref_locator(_str(out.get("selector")))
+            else ""
+        )
         or _str(item.get("placeholder"))
         or _str(item.get("locate"))
         or _str(item.get("prompt"))
@@ -723,22 +816,8 @@ def _apply_trace_to_step(step: dict[str, Any], item: dict[str, Any]) -> dict[str
         out["value"] = item.get("value")
     if item.get("captcha") or kind == "fill_captcha":
         out["captcha"] = True
-    # Bound when we have a usable locator or midscene prompt
-    has_locator = bool(
-        out.get("cli_locator")
-        or out.get("placeholder")
-        or out.get("name")
-        or out.get("role")
-        or (out.get("selector") and not _str(out.get("selector")).startswith("xpath="))
-        or (out.get("driver") == "midscene" and (out.get("prompt") or out.get("locate")))
-        or out.get("captcha")
-        or kind == "goto"
-    )
-    out["ready"] = has_locator or bool(out.get("action", "").startswith("assert"))
+    out["ready"] = _is_durable_step_locator(out, kind=kind or _str(out.get("action")))
     return out
-
-
-_CAPTCHA_QUERY_HINT = "只读取验证码图片中的字符"
 
 
 def _trace_item_to_step(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -762,7 +841,6 @@ def _trace_item_to_step(item: dict[str, Any]) -> dict[str, Any] | None:
     step: dict[str, Any] = {
         "action": "fill" if kind == "fill_captcha" else kind,
         "driver": _str(item.get("driver") or "playwright").lower() or "playwright",
-        "ready": True,
     }
     if kind == "fill_captcha" or item.get("captcha"):
         step["action"] = "fill"
@@ -781,14 +859,26 @@ def _trace_item_to_step(item: dict[str, Any]) -> dict[str, Any] | None:
     ):
         if item.get(key) is not None and _str(item.get(key)):
             step[key] = item[key]
+    from app.services.ui_automation.playwright_cli_session import is_snapshot_ref_locator
+
+    if is_snapshot_ref_locator(_str(step.get("selector"))) and (
+        step.get("cli_locator") or step.get("role") or step.get("placeholder") or step.get("name")
+    ):
+        if step.get("cli_locator"):
+            step["selector"] = step["cli_locator"]
+        elif step.get("placeholder"):
+            step["selector"] = f"placeholder={step['placeholder']}"
+        elif step.get("role") and step.get("name"):
+            step["selector"] = f"role={step['role']}[name=\"{step['name']}\"]"
     if kind == "goto":
         path = _str(item.get("path") or item.get("value") or "/")
         step["target"] = path
         step["value"] = path
     else:
+        sel = _str(step.get("selector"))
         step["target"] = (
             _str(item.get("cli_locator"))
-            or _str(item.get("selector"))
+            or (sel if sel and not is_snapshot_ref_locator(sel) else "")
             or _str(item.get("placeholder"))
             or _str(item.get("locate"))
             or _str(item.get("name"))
@@ -797,6 +887,7 @@ def _trace_item_to_step(item: dict[str, Any]) -> dict[str, Any] | None:
         )
     if item.get("value") is not None and kind in ("fill", "fill_captcha", "press"):
         step["value"] = item.get("value")
+    step["ready"] = _is_durable_step_locator(step, kind=kind)
     return step
 
 
@@ -818,9 +909,17 @@ def _finalize_hydrated_row(raw: dict[str, Any], steps: list[dict[str, Any]]) -> 
     if expected and not any(_str(s.get("action")).startswith("assert") for s in out_steps):
         out_steps.extend(_skeleton_steps_for_row(start="", expected=expected)[1:])
     for s in out_steps:
-        s["ready"] = True
+        # Preserve False from bind; recompute when unset
+        if s.get("ready") is not False:
+            s["ready"] = _is_durable_step_locator(s)
     row["steps"] = out_steps[:40]
-    row["ready"] = True
+    interactive = [
+        s
+        for s in out_steps
+        if _str(s.get("action")) not in ("",)
+        and not _str(s.get("action")).startswith("assert")
+    ]
+    row["ready"] = bool(interactive) and all(bool(s.get("ready")) for s in interactive)
     row["has_assert"] = any(_str(s.get("action")).startswith("assert") for s in out_steps)
     return row
 
@@ -883,56 +982,109 @@ def _split_even(items: list[dict[str, Any]], n: int) -> list[list[dict[str, Any]
     return chunks
 
 
-def _segment_name(chunk: list[dict[str, Any]], fallback: str = "后续操作") -> str:
+def _path_first_segment(path: str) -> str:
+    """First non-empty path segment for business-area cuts (empty for auth paths)."""
+    raw = _str(path).split("?")[0].split("#")[0]
+    if not raw:
+        return ""
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    parts = [p for p in raw.split("/") if p]
+    if not parts:
+        return ""
+    if parts[0].lower() in _AUTH_PATH_SEG:
+        return ""
+    return parts[0].lower()
+
+
+def _segment_label_from_path(
+    chunk: list[dict[str, Any]],
+    *,
+    fallback: str = "后续操作",
+) -> str:
+    """Name a segment from path first-segment — never raw control labels."""
     for item in chunk:
-        name = _str(
-            item.get("name")
-            or item.get("placeholder")
-            or item.get("locate")
-            or item.get("prompt")
-            or item.get("path")
-        )
-        if not name or len(name) > 40:
-            continue
-        if _USER_FIELD.search(name) or _PASS_FIELD.search(name) or _CAPTCHA.search(name):
-            continue
-        return name[:80]
+        seg = _path_first_segment(_str(item.get("path")))
+        if seg:
+            return seg[:80]
     return fallback
+
+
+def _chunk_interactive_count(chunk: list[dict[str, Any]]) -> int:
+    n = 0
+    for item in chunk:
+        kind = _trace_action_kind(item)
+        if kind in ("", "done", "goto"):
+            continue
+        n += 1
+    return n
+
+
+def _merge_tiny_segments(
+    segments: list[tuple[str, list[dict[str, Any]]]],
+    *,
+    min_interactive: int = 2,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Merge segments with too few interactive steps into the previous one."""
+    if not segments:
+        return []
+    out: list[tuple[str, list[dict[str, Any]]]] = [segments[0]]
+    for label, chunk in segments[1:]:
+        if _chunk_interactive_count(chunk) < min_interactive and out:
+            prev_label, prev_chunk = out[-1]
+            out[-1] = (prev_label, list(prev_chunk) + list(chunk))
+        else:
+            out.append((label, chunk))
+    if len(out) >= 2 and _chunk_interactive_count(out[0][1]) < min_interactive:
+        (_, c0), (l1, c1) = out[0], out[1]
+        out = [(l1, list(c0) + list(c1))] + out[2:]
+    return out
+
+
+def _cap_segments(
+    segments: list[tuple[str, list[dict[str, Any]]]],
+    *,
+    max_n: int = 5,
+    fallback: str = "后续操作",
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Keep at most max_n segments; merge overflow into the last (never collapse to 1)."""
+    if len(segments) <= max_n:
+        return segments
+    head = list(segments[: max_n - 1])
+    merged_items: list[dict[str, Any]] = []
+    for _, chunk in segments[max_n - 1 :]:
+        merged_items.extend(chunk)
+    head.append((_segment_label_from_path(merged_items, fallback=fallback), merged_items))
+    return head
 
 
 def _split_tail_segments(
     tail: list[dict[str, Any]],
     labels: list[str] | None = None,
+    *,
+    fallback_name: str = "登录后业务流",
 ) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Split post-login (or whole) trace into labeled chunks for fallback cases."""
+    """Split post-login trace by first-path-segment changes only (no CRUD keyword cuts).
+
+    ``labels`` ignored (no checklist 1:1). SPA with no path change → one segment.
+    """
     if not tail:
         return []
-    labels = [_str(c) for c in (labels or []) if _str(c)]
-    if len(labels) >= 2:
-        chunks = _split_even(tail, len(labels))
-        out: list[tuple[str, list[dict[str, Any]]]] = []
-        for i, label in enumerate(labels):
-            chunk = chunks[i] if i < len(chunks) else []
-            if chunk:
-                out.append((label[:80] or f"用例{i + 1}", chunk))
-        return out
-    if len(labels) == 1:
-        return [(labels[0][:80], list(tail))]
+    del labels  # checklist must not drive even splits
 
     cut_idxs = [0]
+    last_seg = _path_first_segment(_str(tail[0].get("path")))
     for i, item in enumerate(tail):
         if i == 0:
             continue
-        kind = _trace_action_kind(item)
         path = _str(item.get("path"))
-        prev_path = _str(tail[i - 1].get("path"))
-        if kind == "goto" and path and path != prev_path and "/login" not in path.lower():
+        seg = _path_first_segment(path)
+        if seg and seg != last_seg:
             if i - cut_idxs[-1] >= 1:
                 cut_idxs.append(i)
-            continue
-        blob = _trace_label_blob(item)
-        if kind in ("click", "tap") and _BIZ_ANCHOR.search(blob) and i - cut_idxs[-1] >= 2:
-            cut_idxs.append(i)
+            last_seg = seg
+        elif seg:
+            last_seg = seg
 
     cut_idxs = sorted(set(cut_idxs))
     segments: list[tuple[str, list[dict[str, Any]]]] = []
@@ -940,19 +1092,16 @@ def _split_tail_segments(
         end = cut_idxs[j + 1] if j + 1 < len(cut_idxs) else len(tail)
         chunk = tail[start:end]
         if chunk:
-            segments.append((_segment_name(chunk), chunk))
+            segments.append(
+                (_segment_label_from_path(chunk, fallback=fallback_name), chunk)
+            )
+    segments = _cap_segments(segments, max_n=5, fallback=fallback_name)
+    segments = _merge_tiny_segments(segments)
     if len(segments) >= 2:
         return segments
-
-    n = 3 if len(tail) >= 9 else (2 if len(tail) >= 3 else 1)
-    if n == 1:
-        return [(_segment_name(tail), list(tail))]
-    even = _split_even(tail, n)
-    return [
-        (_segment_name(c, fallback=f"用例{i + 1}"), c)
-        for i, c in enumerate(even)
-        if c
-    ]
+    if segments:
+        return [(fallback_name, list(segments[0][1]))]
+    return [(fallback_name, list(tail))]
 
 
 def _trace_summary_for_derive(collapsed: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -976,7 +1125,7 @@ def _trace_summary_for_derive(collapsed: list[dict[str, Any]]) -> list[dict[str,
 
 
 def _is_mega_single_case(rows: list[dict[str, Any]], collapsed: list[dict[str, Any]]) -> bool:
-    """True when LLM returned one case covering most of the explore trace."""
+    """True when a single LLM case looks broken (covers most of the trace with <3 acts)."""
     if len(rows) != 1 or not collapsed:
         return False
     steps = rows[0].get("steps") if isinstance(rows[0].get("steps"), list) else []
@@ -984,7 +1133,97 @@ def _is_mega_single_case(rows: list[dict[str, Any]], collapsed: list[dict[str, A
     n_collapsed = len(collapsed)
     if n_collapsed <= 1:
         return False
+    # Short-step blob covering most of the explore — force fallback
+    if n_steps >= 3:
+        return False
     return n_steps >= max(1, int(n_collapsed * 0.8))
+
+
+def _post_login_collapsed(collapsed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    boundary = _login_boundary_index(collapsed)
+    if boundary < 0 or boundary >= len(collapsed) - 1:
+        return list(collapsed)
+    return list(collapsed[boundary + 1 :])
+
+
+def _distinct_path_segments(items: list[dict[str, Any]]) -> set[str]:
+    out: set[str] = set()
+    for it in items:
+        seg = _path_first_segment(_str(it.get("path")))
+        if seg:
+            out.add(seg)
+    return out
+
+
+def _row_looks_like_login(row: dict[str, Any]) -> bool:
+    name = _norm_ws(_str(row.get("name")))
+    return bool(_LOGIN_BTN.search(name))
+
+
+def _row_interactive_count(row: dict[str, Any]) -> int:
+    steps = row.get("steps") if isinstance(row.get("steps"), list) else []
+    n = 0
+    for s in steps:
+        if not isinstance(s, dict):
+            continue
+        action = _str(s.get("action"))
+        if not action or action == "goto" or action.startswith("assert"):
+            continue
+        n += 1
+    return n
+
+
+def _row_name_is_control_label(row: dict[str, Any]) -> bool:
+    """True when case name equals a step control name/placeholder (over-split smell)."""
+    name = _norm_ws(_str(row.get("name"))).lower()
+    if not name:
+        return False
+    for s in row.get("steps") or []:
+        if not isinstance(s, dict):
+            continue
+        for key in ("name", "placeholder"):
+            label = _norm_ws(_str(s.get(key))).lower()
+            if label and label == name:
+                return True
+    return False
+
+
+def _is_under_split_matrix(rows: list[dict[str, Any]], collapsed: list[dict[str, Any]]) -> bool:
+    """True when LLM kept too few cases while post-login trace spans multiple path modules."""
+    if not rows or not collapsed:
+        return False
+    n = len(rows)
+    if n > 2:
+        return False
+    if n == 2 and not _row_looks_like_login(rows[0]):
+        return False
+    tail = _post_login_collapsed(collapsed)
+    if not tail:
+        return False
+    return len(_distinct_path_segments(tail)) >= 2
+
+
+def _is_over_split_matrix(rows: list[dict[str, Any]], collapsed: list[dict[str, Any]]) -> bool:
+    """True when LLM produced tiny / control-named cases (structural over-split)."""
+    if not rows or len(rows) < 2:
+        return False
+    biz_rows = [r for r in rows if isinstance(r, dict) and not _row_looks_like_login(r)]
+    if not biz_rows:
+        return False
+    short = 0
+    for r in biz_rows:
+        n_int = _row_interactive_count(r)
+        if n_int < 2:
+            return True
+        if _row_name_is_control_label(r):
+            return True
+        if n_int < 3:
+            short += 1
+    tail = _post_login_collapsed(collapsed)
+    path_n = max(1, len(_distinct_path_segments(tail)))
+    if len(biz_rows) > path_n * 2 and short >= max(1, len(biz_rows) // 2):
+        return True
+    return False
 
 
 def _fallback_matrix_from_trace(
@@ -995,20 +1234,20 @@ def _fallback_matrix_from_trace(
     case_name: str | None = None,
     checklist: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """No LLM / LLM fail: split login + post-login segments (checklist or heuristics)."""
+    """No LLM / LLM fail: login + path-module business segments (coarse, no CRUD cuts)."""
     collapsed = _collapse_trace_for_bind(trace)
     if not collapsed:
         return []
     steps_all = _collapsed_to_steps(collapsed)
     name0 = _str(case_name) or _str(goal) or "探索脚本"
-    checks = [c for c in (checklist or []) if _str(c)]
+    del checklist  # never 1:1 checklist → matrix
     boundary = _login_boundary_index(collapsed)
 
     def _single() -> list[dict[str, Any]]:
         return [
             _finalize_hydrated_row(
                 {
-                    "id": "UC-001",
+                    "id": "TC-001",
                     "name": name0[:80],
                     "start_url": start_path or "/",
                     "expected": "",
@@ -1034,7 +1273,7 @@ def _fallback_matrix_from_trace(
                     "id": f"TC-{idx:02d}",
                     "name": _str(label)[:80] or f"用例{idx}",
                     "start_url": start_path or "/",
-                    "expected": _str(label),
+                    "expected": "",
                 },
                 steps,
             )
@@ -1044,14 +1283,13 @@ def _fallback_matrix_from_trace(
         return out
 
     if boundary < 0 or boundary >= len(collapsed) - 1:
-        # No clear login boundary: still try multi-segment split on long traces
+        # No clear login boundary: optional path-module cuts, else one E2E case
         if len(collapsed) >= 4:
-            rest_checks = checks
-            if rest_checks and re.search(r"登录|login|账号", rest_checks[0], re.I):
-                rest_checks = rest_checks[1:] or rest_checks
-            segments = _split_tail_segments(collapsed, rest_checks if len(rest_checks) > 1 else None)
+            segments = _split_tail_segments(
+                collapsed, None, fallback_name=name0[:80] or "探索脚本"
+            )
             rows = _rows_from_segments(segments, start_idx=1, needs_auth=False)
-            if len(rows) >= 2:
+            if rows:
                 return rows
         return _single()
 
@@ -1064,25 +1302,29 @@ def _fallback_matrix_from_trace(
                 "id": "TC-01",
                 "name": "登录成功",
                 "start_url": start_path or "/",
-                "expected": "离开登录页",
+                "expected": "",
             },
             login_steps,
         )
     ]
 
-    rest_checks: list[str]
-    if checks:
-        rest_checks = checks[1:] if re.search(r"登录|login|账号", checks[0], re.I) else list(checks)
-        if not rest_checks:
-            rest_checks = checks[1:] or []
-    else:
-        rest_checks = []
+    # Hollow guard: do not invent a goal-named business case from a 0–1 step tail.
+    if _chunk_interactive_count(tail) < 2:
+        if login_steps and _chunk_interactive_count(head) >= 1:
+            return rows
+        return _single()
 
-    segments = _split_tail_segments(tail, rest_checks if len(rest_checks) > 1 else None)
-    if len(rest_checks) == 1 and not segments:
-        segments = [(rest_checks[0], list(tail))]
-    elif len(rest_checks) == 1 and len(segments) == 1:
-        segments = [(rest_checks[0][:80], segments[0][1])]
+    biz_label = (
+        _str(case_name)
+        or _str(goal)
+        or "登录后业务流"
+    )[:80]
+    # Path-module cuts only; SPA → one business E2E named from case/goal.
+    segments = _split_tail_segments(tail, None, fallback_name=biz_label)
+    if not segments and tail:
+        segments = [(biz_label, list(tail))]
+    elif len(segments) == 1:
+        segments = [(biz_label or segments[0][0], segments[0][1])]
 
     rows.extend(_rows_from_segments(segments, start_idx=2, needs_auth=True))
     return rows if len(rows) >= 2 else (_single() if not rows else rows)
@@ -1097,6 +1339,34 @@ def _apply_login_prefix_to_matrix(rows: list[dict[str, Any]]) -> list[dict[str, 
             row["needs_auth"] = True
         out.append(row)
     return out
+
+
+def warn_if_login_stuck(
+    trace: list[dict[str, Any]] | None,
+    *,
+    matrix: list[dict[str, Any]] | None = None,
+    single_case: bool = False,
+) -> str | None:
+    """User-facing hint when explore barely left auth / produced only a login case."""
+    if single_case:
+        return None
+    collapsed = _collapse_trace_for_bind(trace)
+    if not collapsed:
+        return None
+    boundary = _login_boundary_index(collapsed)
+    thin_tail = False
+    if boundary >= 0 and boundary < len(collapsed) - 1:
+        thin_tail = _chunk_interactive_count(collapsed[boundary + 1 :]) < 2
+    elif boundary >= 0:
+        thin_tail = True
+    rows = [r for r in (matrix or []) if isinstance(r, dict)]
+    only_login = bool(rows) and all(_row_looks_like_login(r) for r in rows)
+    if not thin_tail and not only_login:
+        return None
+    return (
+        "提示：探索似乎未进入业务页（登录后有效操作很少，或仅生成了登录用例）。"
+        "请确认账号密码与验证码是否正确后重试；也可写成「账号密码 user pass」。"
+    )
 
 
 def derive_matrix_from_explore(
@@ -1126,13 +1396,18 @@ def derive_matrix_from_explore(
                 {
                     "role": "system",
                     "content": (
-                        "你是 UI 测试用例拆分助手。根据一次界面探索的操作轨迹，拆成多条可独立执行的用例。"
+                        "你是 UI 测试用例拆分助手。根据一次界面探索的操作轨迹，拆成可独立执行的端到端用例。"
                         "只输出 JSON 对象，键 matrix(array)。每项："
                         "id(string 如 TC-01), name(string), expected(string 可断言终态), "
-                        "step_indexes(array of int，对应输入 trace 摘要里的 i，按该用例需要的操作选取)。"
-                        "规则：按业务场景拆分（登录、列表、新建等），不要把整段探索塞进一条；"
-                        "登录相关操作通常归 TC-01；后续用例的 step_indexes 只含该业务段（不要重复登录步，系统会自动补登录）；"
-                        "每条至少 1 个交互 step_indexes；索引必须来自输入。"
+                        "step_indexes(array of int，对应输入 trace 摘要里的 i)。"
+                        "规则："
+                        "checklist 只是探索检查点，禁止一项 checklist 对应一条 matrix；"
+                        "每条（登录除外）须为可独立理解的完整业务闭环，交互 step_indexes 建议 ≥2；"
+                        "禁止单步用例、禁止仅填一个字段、禁止仅点确认/提交成案；"
+                        "登录相关操作归 TC-01；后续用例不要重复登录步（系统会自动补登录）；"
+                        "按轨迹中真实出现的导航/路径模块划分业务区，不要臆造模块名；"
+                        "名称用业务结果语义，不要用控件裸文案（如字段 placeholder、确定按钮）；"
+                        "索引必须来自输入，优先连续索引。"
                     ),
                 },
                 {
@@ -1205,7 +1480,11 @@ def derive_matrix_from_explore(
         except Exception:  # noqa: BLE001
             rows = []
 
-    if rows and _is_mega_single_case(rows, collapsed):
+    if rows and (
+        _is_mega_single_case(rows, collapsed)
+        or _is_under_split_matrix(rows, collapsed)
+        or _is_over_split_matrix(rows, collapsed)
+    ):
         rows = []
 
     if not rows:

@@ -15,15 +15,19 @@ class UiScenarioAgentSessionCreate(BaseModel):
     browser: str | None = Field(default=None, max_length=32)
     headed: bool = True
     max_steps: int = Field(default=25, ge=1, le=50)
-    engine: Literal["midscene"] = "midscene"
+    engine: Literal["midscene", "playwright"] = "midscene"
     # None = follow env inject; none = skip inject (login cases)
     auth_mode: Literal["none", "account", "token"] | None = None
     account_name: str | None = Field(default=None, max_length=128)
     execution_mode: Literal["explore_codegen", "agent_once"] = "explore_codegen"
+    # scenario = one end-to-end script; cases = split independent case matrix
+    script_layout: Literal["scenario", "cases"] = "scenario"
 
 
 class UiScenarioAgentMessage(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
+    # When set, revise that case_scripts row; otherwise first ready / playwright_code.
+    case_id: str = Field(default="", max_length=64)
 
 
 class UiScenarioAgentConfirm(BaseModel):

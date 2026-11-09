@@ -36,7 +36,7 @@ def list_users(
         q = q.filter(User.approval_status == status)
     total = q.count()
     rows = (
-        q.order_by(User.created_at.desc())
+        q.order_by(User.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()

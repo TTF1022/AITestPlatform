@@ -82,7 +82,7 @@ def list_schedules(
     if search and search.strip():
         q = q.filter(UiSchedule.name.like(f"%{search.strip()}%"))
     total = q.count()
-    rows = q.order_by(UiSchedule.updated_at.desc(), UiSchedule.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = q.order_by(UiSchedule.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[UiScheduleOut](items=[_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

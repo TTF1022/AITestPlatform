@@ -58,6 +58,14 @@ def test_extract_json_takes_first_of_multiple_objects():
     assert data["selector"] == "e8"
 
 
+def test_extract_json_softens_trailing_comma():
+    from app.services.ui_automation.ui_ai_explorer import _extract_json
+
+    data = _extract_json('{"goal":"登录","start_path":"/login","checklist":["登录",],}')
+    assert data["goal"] == "登录"
+    assert data["checklist"] == ["登录"]
+
+
 def test_decide_parse_failure_continues_react_not_llm_error():
     """LLM decide throws → re-snapshot / continue, do not finish with llm_error."""
     fake_cli = MagicMock()

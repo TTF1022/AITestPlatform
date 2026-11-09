@@ -83,6 +83,8 @@ API_SUITE_EMPTY = "场景中没有有效步骤"
 API_CASE_NOT_IN_PROJECT = "用例不属于当前项目"
 API_CASE_BATCH_EMPTY = "请至少选择一条单接口用例"
 API_CASE_BATCH_LIMIT = "一次最多执行 50 条单接口用例"
+BATCH_DELETE_EMPTY = "请至少选择一条记录"
+BATCH_DELETE_LIMIT = "一次最多删除 100 条"
 
 # 性能测试
 PERF_SCENARIO_NOT_FOUND = "压测场景不存在"

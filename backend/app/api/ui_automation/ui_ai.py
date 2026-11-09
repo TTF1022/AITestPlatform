@@ -104,7 +104,7 @@ def list_jobs(
     p, ps = _clamp_pagination(page, page_size)
     q = db.query(UiAiExploreJob).filter(UiAiExploreJob.project_id == project_id)
     total = q.count()
-    rows = q.order_by(UiAiExploreJob.updated_at.desc(), UiAiExploreJob.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = q.order_by(UiAiExploreJob.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[UiAiExploreJobOut](
         items=[_job_out(r) for r in rows],
         total=total,

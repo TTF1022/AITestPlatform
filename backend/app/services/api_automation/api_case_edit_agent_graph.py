@@ -21,6 +21,7 @@ from app.models.api_automation.api_automation import (
 from app.services.ai.effective_ai_settings import LlmRuntime
 from app.services.api_automation.api_scenario_events import emit_log, get_event_bus
 from app.services.api_automation.api_scenario_llm import llm_json
+from app.services.api_automation.openapi_import import normalize_path_template
 
 log = logging.getLogger(__name__)
 
@@ -585,7 +586,7 @@ def apply_revisions_from_plan(
             continue
         row.name = str(draft.get("name") or row.name)[:512]
         row.method = str(draft.get("method") or row.method or "GET").upper()
-        row.path = str(draft.get("path") or row.path or "/")
+        row.path = normalize_path_template(str(draft.get("path") or row.path or "/"))
         row.query_json = _as_str_dict(draft.get("query"))
         row.headers_json = _as_str_dict(draft.get("headers"))
         row.body_type = str(draft.get("body_type") or row.body_type or "none")

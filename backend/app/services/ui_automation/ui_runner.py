@@ -698,7 +698,7 @@ def execute_ui_script(
     on_log: Callable[[str], None] | None = None,
     on_step: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run a ``def run(page)`` Python script, or a Node ``async function run(page, agent)`` script."""
+    """Run a ``def run(page)`` Python script or Node Midscene script."""
     from app.services.ui_automation.ui_node_script import is_node_ui_script
 
     if is_node_ui_script(script):

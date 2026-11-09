@@ -181,7 +181,7 @@ def list_plans(
         pat = f"%{search.strip()}%"
         filtered = filtered.filter(TestPlan.name.like(pat))
     total = filtered.count()
-    rows = filtered.order_by(TestPlan.updated_at.desc(), TestPlan.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(TestPlan.id.desc()).offset((p - 1) * ps).limit(ps).all()
     titles = requirement_titles(db, rows)
     return Page[TestPlanOut](
         items=[plan_to_out(db, r, titles) for r in rows],
@@ -275,7 +275,7 @@ def list_cycles(
     rows = (
         db.query(TestCycle)
         .filter(TestCycle.plan_id == plan_id)
-        .order_by(TestCycle.updated_at.desc(), TestCycle.id.desc())
+        .order_by(TestCycle.id.desc())
         .all()
     )
     return [_cycle_to_out(db, c) for c in rows]

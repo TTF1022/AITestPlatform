@@ -34,6 +34,7 @@ type AppDevice = {
   last_heartbeat_at: string | null
   current_run_id: number | null
   notes: string
+  created_at: string
 }
 
 type PageRes<T> = { items: T[]; total: number }
@@ -214,6 +215,12 @@ export default function AppDeviceList() {
       width: 160,
       ellipsis: true,
       render: (v: string | null) => formatBeijing(v),
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
     },
     {
       title: '操作',

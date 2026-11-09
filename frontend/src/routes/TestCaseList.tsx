@@ -224,6 +224,8 @@ export default function TestCaseList() {
   const [statusFilter, setStatusFilter] = useState<string | undefined>()
   const [exporting, setExporting] = useState(false)
   const [automateCase, setAutomateCase] = useState<TestCase | null>(null)
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [batchDeleting, setBatchDeleting] = useState(false)
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -427,10 +429,33 @@ export default function TestCaseList() {
         return
       }
       message.success('已删除')
+      setSelectedIds((prev) => prev.filter((x) => x !== id))
       qc.invalidateQueries({ queryKey: ['testcases', pid] })
       qc.invalidateQueries({ queryKey: ['testcases', 'modules', pid] })
     } catch {
       message.error('删除失败')
+    }
+  }
+
+  async function handleBatchDelete(ids: number[]) {
+    if (!ids.length) return
+    setBatchDeleting(true)
+    try {
+      const res = await apiJson<{ deleted: number }>(
+        `/api/v1/projects/${pid}/test-cases/batch-delete`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ ids }),
+        },
+      )
+      message.success(`已删除 ${res.deleted} 条`)
+      setSelectedIds([])
+      qc.invalidateQueries({ queryKey: ['testcases', pid] })
+      qc.invalidateQueries({ queryKey: ['testcases', 'modules', pid] })
+    } catch (e) {
+      message.error(errText(e))
+    } finally {
+      setBatchDeleting(false)
     }
   }
 
@@ -578,8 +603,8 @@ export default function TestCaseList() {
       },
     },
     {
-      title: '更新时间',
-      dataIndex: 'updated_at',
+      title: '创建时间',
+      dataIndex: 'created_at',
       width: 170,
       render: (v: string) => formatBeijing(v),
     },
@@ -679,6 +704,15 @@ export default function TestCaseList() {
           <Button type="primary" onClick={openCreate}>
             新建用例
           </Button>
+          <Popconfirm
+            title={`确定删除选中的 ${selectedIds.length} 条用例？`}
+            disabled={selectedIds.length === 0}
+            onConfirm={() => void handleBatchDelete(selectedIds)}
+          >
+            <Button danger disabled={selectedIds.length === 0} loading={batchDeleting}>
+              批量删除{selectedIds.length > 0 ? `（${selectedIds.length}）` : ''}
+            </Button>
+          </Popconfirm>
           <Dropdown
             menu={{
               items: exportMenuItems,
@@ -704,6 +738,10 @@ export default function TestCaseList() {
               loading={listQuery.isLoading}
               columns={columns}
               dataSource={items}
+              rowSelection={{
+                selectedRowKeys: selectedIds,
+                onChange: (keys) => setSelectedIds(keys.map((k) => Number(k))),
+              }}
               pagination={{
                 current: page,
                 pageSize,

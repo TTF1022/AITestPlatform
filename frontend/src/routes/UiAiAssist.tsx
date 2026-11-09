@@ -16,6 +16,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { apiJson, ApiError } from '../api/client'
+import ScriptCodeEditor from '../components/ScriptCodeEditor'
 import PageBanner from './PageBanner'
 type TestCase = {
   id: number
@@ -312,18 +313,17 @@ export default function UiAiAssist() {
           {job.data && (
             <Space direction="vertical" style={{ width: '100%' }}>
               <Typography.Text strong>Python 脚本</Typography.Text>
-              <Input.TextArea
+              <ScriptCodeEditor
+                className="ui-ai-assist-script-monaco"
                 value={script}
-                onChange={(e) =>
+                height={360}
+                onChange={(text) =>
                   setScriptBound({
                     id: job.data?.id ?? null,
                     code: serverScript,
-                    text: e.target.value,
+                    text,
                   })
                 }
-                rows={16}
-                spellCheck={false}
-                style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
               />
               <Space wrap>
                 <Button

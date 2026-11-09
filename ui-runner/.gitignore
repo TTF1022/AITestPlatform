@@ -4,3 +4,5 @@ midscene_run/
 test-results/
 playwright-report/
 blob-report/
+.raina-e2e-tmp/
+.e2e/

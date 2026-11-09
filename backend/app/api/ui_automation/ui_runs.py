@@ -25,7 +25,7 @@ from app.schemas.ui_automation.ui_automation import (
 from app.services.ai.effective_ai_settings import get_llm_runtime
 from app.services.file_storage import absolute_path_for_storage_key
 from app.services.ui_automation.ui_report import build_html_report, build_junit_xml
-from app.services.ui_automation.ui_run_fix import confirm_fix, get_fix, hydrate_fix, start_repair_explore
+from app.services.ui_automation.ui_run_fix import confirm_fix, get_fix, hydrate_fix, start_run_fix
 from app.tasks.ui_automation.run_ui_case import enqueue_run_ui_case
 from app.user_messages import UI_ENV_NOT_FOUND, UI_RUN_NOT_FOUND, UI_SCREENSHOT_NOT_FOUND, UI_SUITE_EMPTY, UI_SUITE_NOT_FOUND
 
@@ -60,7 +60,7 @@ def list_runs(
     if trigger_type:
         filtered = filtered.filter(UiRun.trigger_type == trigger_type)
     total = filtered.count()
-    rows = filtered.order_by(UiRun.updated_at.desc(), UiRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(UiRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[UiRunOut](
         items=[UiRunOut.model_validate(r) for r in rows],
         total=total,
@@ -290,12 +290,14 @@ def _fix_out(meta: dict) -> UiRunFixOut:
         patch_message=str(meta.get("patch_message") or ""),
         rerun_id=meta.get("rerun_id"),
         explore_session_id=meta.get("explore_session_id"),
+        failure_screenshot_key=meta.get("failure_screenshot_key"),
+        failure_step_id=meta.get("failure_step_id"),
         events=[e for e in events if isinstance(e, dict)],
     )
 
 
 @router.post("/{run_id}/ai-fix", response_model=UiRunFixOut, status_code=201)
-def start_run_fix(
+def start_run_fix_api(
     project_id: int,
     run_id: int,
     db: Session = Depends(get_db),
@@ -306,7 +308,7 @@ def start_run_fix(
     llm_cfg = get_llm_runtime(db)
     if not llm_cfg.api_key.strip():
         raise AppError("bad_request", "未配置 LLM API Key", status_code=400)
-    meta = start_repair_explore(db, run, user_id=user.id, llm_cfg=llm_cfg)
+    meta = start_run_fix(db, run, user_id=user.id, llm_cfg=llm_cfg)
     return _fix_out(meta)
 
 
@@ -319,7 +321,7 @@ def get_run_fix(
     _: ProjectMember = Depends(require_project_role("viewer")),
 ) -> UiRunFixOut:
     _require_run(db, project_id, run_id)
-    meta = get_fix(fix_id)
+    meta = get_fix(db, fix_id)
     if meta is None or meta.get("run_id") != run_id or meta.get("project_id") != project_id:
         raise AppError("not_found", "修复会话不存在", status_code=404)
     return _fix_out(hydrate_fix(db, meta))
@@ -336,7 +338,7 @@ def confirm_run_fix(
     user: User = Depends(get_current_user),
 ) -> UiRunFixOut:
     _require_run(db, project_id, run_id)
-    meta = get_fix(fix_id)
+    meta = get_fix(db, fix_id)
     if meta is None or meta.get("run_id") != run_id or meta.get("project_id") != project_id:
         raise AppError("not_found", "修复会话不存在", status_code=404)
     if body.action == "cancel" and meta.get("status") in ("exploring", "awaiting_confirm"):

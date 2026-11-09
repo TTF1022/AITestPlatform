@@ -155,6 +155,7 @@ class ExploreRuntime:
     own_session: bool = True
     logs: list[str] = field(default_factory=list)
     midscene_model_config: dict[str, str] | None = None
+    agent_driver: str = "midscene"
     captcha_fail_count: int = 0
 
 
@@ -285,6 +286,10 @@ def build_ui_explore_graph(rt: ExploreRuntime):
                     midscene_model_config=rt.midscene_model_config,
                     on_log=lambda m: _log(rt, m),
                     snapshot=snap,
+                    agent_driver=rt.agent_driver,
+                    base_url=str(state.get("base_url") or ""),
+                    current_url=str(state.get("url") or ""),
+                    ctx=dict(state.get("ctx") or {}),
                 )
                 retry_ok = bool(rows)
             except Exception as ex:  # noqa: BLE001
@@ -609,13 +614,15 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             if problem_snap:
                 stuck_nudge = (
                     "已连续多次 fill 同一输入框，且页面仍有校验/问题提示。"
-                    "请根据候选控件改填其它框或 click 提交类按钮；禁止再 fill 同一 selector。"
+                    "请根据候选控件改填其它框或 click 提交/登录类按钮；禁止再 fill 同一 selector；"
+                    "禁止再对验证码图片做 midscene 读图，除非验证码输入框仍为空。"
                 )
             else:
                 stuck_nudge = (
                     "已连续多次 fill 同一输入框且未前进。"
-                    "下一步必须从候选控件中选一个不同动作（通常 click 表单末按钮）；"
-                    "禁止再 fill 同一 selector。"
+                    "若仍在登录页：下一步必须 click「登录」/「提交」按钮（从候选控件选），"
+                    "禁止再 fill 同一 selector，禁止再读验证码图。"
+                    "其它页面：从候选控件选一个不同动作（通常 click 表单末按钮）。"
                 )
             if candidates:
                 stuck_nudge = f"{stuck_nudge}\n{candidates}"
@@ -638,9 +645,11 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             if problem_snap:
                 stuck_nudge = PROBLEM_REACT_NUDGE
             else:
+                captcha_hint = "若是验证码场景可用 midscene 读图后 Playwright fill"
                 stuck_nudge = (
                     "已连续多次点击同一控件仍未前进。"
-                    "请换候选中的其它控件，或 midscene 读验证码后 fill；禁止继续空点同一按钮。"
+                    "请换 snapshot/候选中的其它 ref 或 role+name；"
+                    f"{captcha_hint}；禁止继续空点同一按钮。"
                 )
             if candidates:
                 stuck_nudge = f"{stuck_nudge}\n{candidates}"
@@ -739,6 +748,7 @@ def build_ui_explore_graph(rt: ExploreRuntime):
                 url=url,
                 on_log=lambda m: _log(rt, m),
                 midscene_model_config=rt.midscene_model_config,
+                agent_driver=rt.agent_driver,
             )
             for row in rows:
                 tagged = _tag_case(row, case_id)
@@ -763,7 +773,9 @@ def build_ui_explore_graph(rt: ExploreRuntime):
                 "url": url,
                 "error": "",
                 "midscene_nudge": (
-                    f"上一步操作失败（{str(ex)[:120]}）。请根据最新 snapshot 换 locator 或改用 midscene，继续目标。"
+                    f"上一步操作失败（{str(ex)[:120]}）。"
+                    "请根据最新 snapshot 换其它 ref/role+name；"
+                    f"仅当无可用控件信息（canvas/纯图片）时才设 driver={rt.agent_driver or 'midscene'}，继续目标。"
                 ),
             }
         act_name = str(decision.get("action") or "act").strip() or "act"
@@ -804,13 +816,14 @@ def build_ui_explore_graph(rt: ExploreRuntime):
         elif rows and any(r.get("explore_noop") for r in rows):
             out["midscene_nudge"] = (
                 "上一步 Midscene 未能执行（缺 CDP 或模型配置）。"
-                "请改用 Playwright 操作，或检查 Midscene 配置后重试。"
+                "请改用 Playwright ref/role+name 继续；验证码场景才依赖 Midscene 读图。"
             )
         elif rows and any(
             r.get("driver") == "midscene" and r.get("status") == "error" for r in rows
         ):
             out["midscene_nudge"] = (
-                "上一步 Midscene 执行失败。请改用 Playwright locator，或换更明确的 prompt。"
+                "上一步 Midscene 执行失败。请改用 Playwright locator（ref/role+name）；"
+                "仅 canvas/无控件信息时才换更明确的 midscene prompt。"
             )
         elif rows and any(r.get("explore_problem_assert_skip") for r in rows):
             out["midscene_nudge"] = PROBLEM_REACT_NUDGE
@@ -882,14 +895,14 @@ def run_ui_explore_graph(
     on_screenshot: Callable[[bytes, dict[str, Any]], str | None] | None = None,
     session: PlaywrightCliSession | None = None,
     midscene_model_config: dict[str, str] | None = None,
+    agent_driver: str = "midscene",
     storage_state: dict[str, Any] | str | None = None,
     extra_http_headers: dict[str, str] | None = None,
     local_storage: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run LangGraph explore; returns trace (no done rows unless error).
 
-    Midscene steps run over CDP (aiTap/aiInput/aiQuery). Captcha is a recipe:
-    aiQuery then playwright-cli fill. Captcha invalid → auto retry ≤3, then on_need_human.
+    Midscene steps run over CDP (aiTap/aiInput/aiQuery). Captcha: aiQuery then playwright-cli fill.
     """
     own = session is None
     cli = session or PlaywrightCliSession(
@@ -901,6 +914,9 @@ def run_ui_explore_graph(
         extra_http_headers=extra_http_headers,
         local_storage=local_storage,
     )
+    driver = (agent_driver or "midscene").strip().lower()
+    if driver != "midscene":
+        driver = "midscene"
     rt = ExploreRuntime(
         cli=cli,
         llm=llm_cfg,
@@ -911,6 +927,7 @@ def run_ui_explore_graph(
         should_cancel=should_cancel,
         own_session=own,
         midscene_model_config=midscene_model_config,
+        agent_driver=driver,
     )
     graph = build_ui_explore_graph(rt)
     plan0 = _plan_for_case(dict(plan or {}), 0)

@@ -24,6 +24,7 @@ import {
   type Kv,
 } from '../components/TestDataVariables'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type UiEnv = {
@@ -45,6 +46,7 @@ type UiEnv = {
   default_timeout_ms: number
   step_retries: number
   is_default: boolean
+  created_at: string
 }
 
 type PageRes<T> = { items: T[]; total: number; page: number; page_size: number }
@@ -258,6 +260,12 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
       dataIndex: 'is_default',
       width: 70,
       render: (v: boolean) => (v ? '是' : ''),
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
     },
     {
       title: '操作',

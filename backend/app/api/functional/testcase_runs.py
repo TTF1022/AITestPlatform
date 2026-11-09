@@ -97,7 +97,7 @@ def list_runs(
         filtered = filtered.filter(TestCaseRun.mode == mode)
     total = filtered.count()
     rows = (
-        filtered.order_by(TestCaseRun.updated_at.desc(), TestCaseRun.id.desc())
+        filtered.order_by(TestCaseRun.id.desc())
         .offset((p - 1) * ps)
         .limit(ps)
         .all()

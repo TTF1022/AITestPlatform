@@ -70,7 +70,7 @@ def list_runs(
     if status and status.strip():
         filtered = filtered.filter(ApiRun.status == status.strip())
     total = filtered.count()
-    rows = filtered.order_by(ApiRun.updated_at.desc(), ApiRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(ApiRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiRunOut](
         items=[ApiRunOut.model_validate(r) for r in rows],
         total=total,
@@ -131,6 +131,7 @@ def export_run(
             "duration_ms": r.duration_ms,
             "error_message": r.error_message or "",
             "assertion_results_json": r.assertion_results_json if isinstance(r.assertion_results_json, list) else [],
+            "extract_results_json": r.extract_results_json if isinstance(r.extract_results_json, dict) else {},
             "response_body_text": r.response_body_text or "",
         }
         for r in rows

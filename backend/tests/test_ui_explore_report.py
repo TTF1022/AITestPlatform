@@ -392,6 +392,7 @@ def test_hydrate_without_case_id_splits_at_login():
 
 
 def test_derive_matrix_from_explore_fallback_splits_checklist():
+    """Checklist length must not drive 1:1 matrix rows — login + one business E2E."""
     trace = [
         {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
         {
@@ -430,14 +431,18 @@ def test_derive_matrix_from_explore_fallback_splits_checklist():
         checklist=["登录", "项目列表", "新建项目"],
         case_name="项目管理",
     )
-    assert len(rows) >= 2
+    assert len(rows) == 2
+    assert rows[0]["id"] == "TC-01"
+    assert rows[1]["id"] == "TC-02"
+    assert "项目管理" in (rows[1].get("name") or "")
     assert all(r.get("ready") for r in rows)
     cases = matrix_to_case_scripts(rows, username="admin", password="x", start_path="/login")
-    assert sum(1 for c in cases if c.get("ready") and (c.get("code") or "").strip()) >= 2
-    non_login = next(c for c in cases if "登录" not in (c.get("name") or ""))
+    assert sum(1 for c in cases if c.get("ready") and (c.get("code") or "").strip()) == 2
+    non_login = cases[1]
     assert "env.username" not in (non_login["code"] or "")
     assert non_login.get("needs_auth") is True
     assert "// auth:" in (non_login["code"] or "")
+    assert "新建项目" in (non_login["code"] or "")
 
 
 def test_derive_matrix_from_explore_llm_step_indexes():
@@ -446,7 +451,7 @@ def test_derive_matrix_from_explore_llm_step_indexes():
             return (
                 '{"matrix":['
                 '{"id":"TC-01","name":"登录成功","expected":"首页","step_indexes":[0,1,2]},'
-                '{"id":"TC-02","name":"进入项目","expected":"列表","step_indexes":[3]}'
+                '{"id":"TC-02","name":"进入项目","expected":"列表","step_indexes":[3,4]}'
                 "]}"
             )
 
@@ -471,6 +476,12 @@ def test_derive_matrix_from_explore_llm_step_indexes():
             "status": "ok",
             "driver": "playwright",
             "name": "项目管理",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "项目列表",
         },
     ]
     rows = derive_matrix_from_explore(
@@ -544,10 +555,55 @@ def test_derive_matrix_empty_checklist_still_splits():
         checklist=[],
         case_name="端到端探索",
     )
-    assert len(rows) >= 2
-    assert all(r.get("id") != "UC-001" or len(rows) > 1 for r in rows)
+    # Coarse fallback: login + one SPA business E2E (no CRUD keyword cuts)
+    assert len(rows) == 2
     assert rows[0]["id"] == "TC-01"
+    assert rows[1]["name"] == "端到端探索"
     assert not any(r.get("id") == "UC-001" for r in rows)
+
+
+def test_derive_matrix_fallback_same_path_is_one_business_case():
+    """Without LLM, same-path CRUD stays one business case — no 确定/控件成案."""
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "侧栏入口"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "新建需求"},
+        {"kind": "fill", "status": "ok", "driver": "playwright", "placeholder": "标题", "value": "t1"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "保存"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "编辑"},
+        {"kind": "fill", "status": "ok", "driver": "playwright", "placeholder": "标题", "value": "t2"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "保存"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "删除"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "确定"},
+    ]
+    rows = derive_matrix_from_explore(
+        prompt="登录后需求 CRUD",
+        goal="需求创建编辑删除",
+        trace=trace,
+        llm=None,
+        start_path="/login",
+        checklist=["登录", "创建", "编辑", "删除"],
+        case_name="需求全流程",
+    )
+    assert rows[0]["id"] == "TC-01"
+    assert len(rows) == 2
+    assert rows[1]["name"] == "需求全流程"
+    biz_names = [str(r.get("name") or "") for r in rows[1:]]
+    assert not any(n in ("保存", "确定", "标题") for n in biz_names)
 
 
 def test_derive_matrix_no_login_button_uses_captcha_boundary():
@@ -606,8 +662,8 @@ def test_derive_matrix_no_login_button_uses_captcha_boundary():
     assert len(ready) >= 2
 
 
-def test_derive_matrix_llm_mega_single_triggers_fallback():
-    """LLM returning one case that covers the whole trace should re-split via fallback."""
+def test_derive_matrix_llm_single_crud_keeps_e2e():
+    """Single post-login create op: LLM one E2E case is kept."""
 
     class MegaLlm:
         def chat_complete(self, *args, **kwargs):
@@ -638,7 +694,7 @@ def test_derive_matrix_llm_mega_single_triggers_fallback():
             "kind": "click",
             "status": "ok",
             "driver": "playwright",
-            "name": "项目管理",
+            "name": "侧栏",
         },
         {
             "kind": "click",
@@ -655,5 +711,335 @@ def test_derive_matrix_llm_mega_single_triggers_fallback():
         start_path="/login",
         checklist=["登录", "项目列表", "新建项目"],
     )
-    assert len(rows) >= 2
-    assert not any(r.get("id") == "UC-001" for r in rows)
+    assert len(rows) == 1
+    assert rows[0]["id"] == "UC-001"
+    assert rows[0].get("ready")
+
+
+def test_derive_matrix_llm_under_split_falls_back_by_path_modules():
+    """Login + one mega case spanning multiple path modules must fall back."""
+
+    class FatLlm:
+        def chat_complete(self, *args, **kwargs):
+            return (
+                '{"matrix":['
+                '{"id":"TC-01","name":"登录成功","expected":"ok","step_indexes":[0,1,2]},'
+                '{"id":"TC-02","name":"项目与需求全流程","expected":"完成",'
+                '"step_indexes":[3,4,5,6]}'
+                "]}"
+            )
+
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "项目菜单",
+            "path": "/projects",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "新建项目",
+            "path": "/projects",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "需求菜单",
+            "path": "/requirements",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "新建需求",
+            "path": "/requirements",
+        },
+    ]
+    rows = derive_matrix_from_explore(
+        prompt="登录后项目与需求",
+        goal="多模块探索",
+        trace=trace,
+        llm=FatLlm(),
+        start_path="/login",
+        checklist=["登录", "项目", "需求"],
+        case_name="多模块探索",
+    )
+    assert rows[0]["name"] == "登录成功"
+    assert not any("全流程" in str(r.get("name") or "") for r in rows)
+    # Path-module coarse fallback: login + projects + requirements
+    assert len(rows) >= 3
+    names = " ".join(str(r.get("name") or "") for r in rows[1:])
+    assert "projects" in names and "requirements" in names
+
+
+def test_derive_matrix_login_ignores_reason_containing_login():
+    """Business click with reason『登录后…』must not become the login boundary."""
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "密码",
+            "value": "x",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "新建项目",
+            "reason": "登录后点击新建项目打开弹窗",
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "* 名称",
+            "value": "demo",
+        },
+    ]
+    rows = derive_matrix_from_explore(
+        prompt="登录后新建项目",
+        goal="新建项目",
+        trace=trace,
+        llm=None,
+        start_path="/login",
+        case_name="新建项目",
+    )
+    assert len(rows) == 2
+    assert rows[0]["name"] == "登录成功"
+    login_code = matrix_to_case_scripts(rows, username="admin", password="x", start_path="/login")[0][
+        "code"
+    ]
+    assert "新建项目" not in (login_code or "")
+    assert "登录" in (login_code or "") or "账号" in (login_code or "")
+    assert "新建项目" in (rows[1].get("name") or "") or any(
+        (s.get("name") == "新建项目")
+        for s in (rows[1].get("steps") or [])
+        if isinstance(s, dict)
+    )
+
+
+def test_derive_matrix_llm_over_split_falls_back():
+    """Tiny LLM cases named after controls are rejected for coarse fallback."""
+
+    class TinyLlm:
+        def chat_complete(self, *args, **kwargs):
+            return (
+                '{"matrix":['
+                '{"id":"TC-01","name":"登录成功","expected":"ok","step_indexes":[0,1,2]},'
+                '{"id":"TC-02","name":"* 名称","expected":"x","step_indexes":[3]},'
+                '{"id":"TC-03","name":"确定","expected":"y","step_indexes":[4]}'
+                "]}"
+            )
+
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "* 名称",
+            "value": "demo",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "确定",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "查看详情",
+        },
+    ]
+    rows = derive_matrix_from_explore(
+        prompt="登录后新建",
+        goal="新建流程",
+        trace=trace,
+        llm=TinyLlm(),
+        start_path="/login",
+        case_name="新建流程",
+    )
+    assert rows[0]["name"] == "登录成功"
+    assert len(rows) == 2
+    assert rows[1]["name"] == "新建流程"
+    assert not any(str(r.get("name") or "") in ("* 名称", "确定") for r in rows)
+
+
+def test_warn_if_login_stuck_when_thin_tail():
+    from app.services.ui_automation.ui_explore_report import warn_if_login_stuck
+
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "密码",
+            "value": "x",
+        },
+    ]
+    msg = warn_if_login_stuck(
+        trace,
+        matrix=[{"id": "TC-01", "name": "登录成功"}],
+        single_case=False,
+    )
+    assert msg and "未进入业务页" in msg
+    assert warn_if_login_stuck(trace, single_case=True) is None
+
+
+def test_derive_matrix_fallback_hollow_tail_keeps_login_only():
+    """Post-login 0–1 interactive steps must not invent a goal-named TC-02."""
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "密码",
+            "value": "123456",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "密码",
+            "value": "admin123",
+        },
+    ]
+    rows = derive_matrix_from_explore(
+        prompt="登录系统 admin admin123 创建项目 CRUD",
+        goal="登录后创建项目并完成需求 CRUD 全流程探索",
+        trace=trace,
+        llm=None,
+        start_path="/login",
+        case_name="登录后创建项目并完成需求 CRUD 全流程探索",
+    )
+    assert len(rows) == 1
+    assert rows[0]["id"] == "TC-01"
+    assert rows[0]["name"] == "登录成功"
+    assert not any("全流程" in str(r.get("name") or "") for r in rows)
+
+
+def test_derive_matrix_llm_same_path_keeps_complete_business_case():
+    """Same-path multi-step LLM business case is kept (no CRUD under-split)."""
+
+    class OkLlm:
+        def chat_complete(self, *args, **kwargs):
+            return (
+                '{"matrix":['
+                '{"id":"TC-01","name":"登录成功","expected":"ok","step_indexes":[0,1,2]},'
+                '{"id":"TC-02","name":"需求全流程","expected":"完成",'
+                '"step_indexes":[3,4,5,6,7]}'
+                "]}"
+            )
+
+    trace = [
+        {"kind": "goto", "path": "/login", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "placeholder": "账号",
+            "value": "admin",
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "role": "button",
+            "name": "登录",
+        },
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "新建需求"},
+        {"kind": "fill", "status": "ok", "driver": "playwright", "placeholder": "标题", "value": "a"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "保存"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "编辑"},
+        {"kind": "click", "status": "ok", "driver": "playwright", "name": "删除"},
+    ]
+    rows = derive_matrix_from_explore(
+        prompt="登录后需求",
+        goal="需求全流程",
+        trace=trace,
+        llm=OkLlm(),
+        start_path="/login",
+    )
+    assert len(rows) == 2
+    assert rows[1]["name"] == "需求全流程"

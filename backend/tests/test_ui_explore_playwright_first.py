@@ -281,7 +281,10 @@ def test_trace_to_explore_script_uses_node_when_midscene_step():
     code = trace_to_explore_script(title="t", base_url="https://x", trace=trace, start_path="/")
     assert code.startswith("async function run(page, agent)")
     assert "getByPlaceholder" in code or ".fill(" in code
-    assert "agent.aiTap" in code
+    # Named midscene locate / role=button → Playwright, not aiTap
+    assert "aiTap" not in code
+    assert "getByRole" in code
+    assert "创建" in code
 
 
 def test_take_snapshot_appends_dom_form_hints():

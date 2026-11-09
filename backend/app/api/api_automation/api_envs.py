@@ -81,7 +81,7 @@ def list_envs(
     if search and search.strip():
         filtered = filtered.filter(ApiEnvironment.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(ApiEnvironment.updated_at.desc(), ApiEnvironment.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(ApiEnvironment.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiEnvOut](items=[_env_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

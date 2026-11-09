@@ -1,10 +1,14 @@
 import datetime
 
 from sqlalchemy import JSON, BigInteger, ForeignKey, String, Text
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.datetime_json import BeijingDateTime
 from app.models.base import Base, TimestampMixin
+
+# 附件抽取文本可能超过 MySQL TEXT(64KB)
+ExtractedText = Text().with_variant(MEDIUMTEXT(), "mysql")
 
 
 class Requirement(Base, TimestampMixin):
@@ -17,7 +21,7 @@ class Requirement(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(64), default="draft")
     priority: Mapped[str | None] = mapped_column(String(64), nullable=True)
     creator_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    extracted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    extracted_text: Mapped[str | None] = mapped_column(ExtractedText, nullable=True)
     analysis_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     analyzed_at: Mapped[datetime.datetime | None] = mapped_column(BeijingDateTime, nullable=True)
     analysis_messages_json: Mapped[list | None] = mapped_column(JSON, nullable=True)

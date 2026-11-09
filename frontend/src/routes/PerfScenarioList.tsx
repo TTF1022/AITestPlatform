@@ -17,6 +17,7 @@ import { useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type CaseItem = { case_id: number; weight: number }
@@ -33,6 +34,7 @@ type PerfScenario = {
   run_time_sec: number
   think_time_ms: number
   sla: Sla
+  created_at: string
 }
 
 type ApiCase = { id: number; name: string; method: string; path: string }
@@ -268,6 +270,12 @@ export default function PerfScenarioList() {
     },
     { title: '并发', dataIndex: 'users', width: 70 },
     { title: '时长(s)', dataIndex: 'run_time_sec', width: 80 },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
+    },
     {
       title: '操作',
       width: 220,

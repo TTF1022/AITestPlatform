@@ -160,7 +160,7 @@ def list_cases(
     if search and search.strip():
         filtered = filtered.filter(UiCase.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(UiCase.updated_at.desc(), UiCase.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(UiCase.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[UiCaseOut](items=[_case_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

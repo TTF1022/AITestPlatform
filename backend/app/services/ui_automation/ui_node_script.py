@@ -8,13 +8,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.services.ui_automation.playwright_cli_session import is_snapshot_ref_locator
-
-_CAPTCHA = re.compile(r"验证码|captcha|verify[\s_-]?code|vcode", re.I)
-_USER_FIELD = re.compile(r"账号|用户名|username|user\s*name", re.I)
-_PASS_FIELD = re.compile(r"密码|password|passwd", re.I)
-_CAPTCHA_QUERY_PROMPT = (
-    "只读取验证码图片中的字符；忽略输入框已有文字与背景噪点；"
-    "只输出字符本身，不要引号空格或解释"
+from app.services.ui_automation.ui_lexicon import (
+    CAPTCHA as _CAPTCHA,
+    CAPTCHA_QUERY_PROMPT as _CAPTCHA_QUERY_PROMPT,
+    PASS_FIELD as _PASS_FIELD,
+    USER_FIELD as _USER_FIELD,
 )
 
 
@@ -22,8 +20,19 @@ def is_node_ui_script(script: str) -> bool:
     return "async function run" in (script or "")
 
 
+# Codegen fail-loud markers — scripts containing these are not deliverable.
+_MISSING_STABLE_LOCATOR = "缺少稳定 Playwright locator"
+
+
+def script_has_missing_stable_locator(script: str) -> bool:
+    """True when codegen emitted throw for missing durable Playwright locator."""
+    return _MISSING_STABLE_LOCATOR in (script or "")
+
+
 def is_runnable_ui_script(script: str) -> bool:
     text = script or ""
+    if script_has_missing_stable_locator(text):
+        return False
     return "def run" in text or "async function run" in text
 
 
@@ -155,11 +164,14 @@ _GETBY_PREFIX = re.compile(
 )
 
 
+_LOCATOR_CALL = re.compile(r"^locator\s*\(", re.I)
+
+
 def _page_locator_expr(raw: str) -> str:
     """Turn explore selector / cli_locator into a JS page.* locator expression (no await).
 
-    Never wrap getBy* strings in page.locator(\"getBy...\") — that makes Playwright
-    parse them as CSS and fail on `{`.
+    Never wrap getBy* / locator(...) strings in page.locator(\"...\") — that makes
+    Playwright parse them as CSS and fail on `{` or nested locator calls.
     """
     from app.services.ui_automation.ui_runner import rewrite_getby_name, sanitize_accessible_name
 
@@ -172,6 +184,9 @@ def _page_locator_expr(raw: str) -> str:
         return rewrite_getby_name(s)
     if _GETBY_PREFIX.match(s):
         return rewrite_getby_name(f"page.{s}")
+    # Bare locator('div').filter(...) from generate-locator — prefix page. once
+    if _LOCATOR_CALL.match(s):
+        return f"page.{s}"
     if s.startswith("placeholder="):
         ph = s.split("=", 1)[1].strip().strip("\"'")
         return f"page.getByPlaceholder({_js(ph)})"
@@ -196,6 +211,11 @@ def _page_locator_expr(raw: str) -> str:
         return f"page.getByTestId({_js(tid)})"
     if is_snapshot_ref_locator(s):
         return ""
+    # Never double-wrap an already-JS locator expression stringified as CSS
+    if "locator(" in s or "getBy" in s or ".filter(" in s or ".nth(" in s:
+        if not s.startswith("page."):
+            return f"page.{s}" if _LOCATOR_CALL.match(s) else s
+        return s
     return f"page.locator({_js(s)})"
 
 
@@ -299,6 +319,17 @@ def _explore_page_locator(action: dict[str, Any]) -> str:
     return ""
 
 
+def _playwright_name_from_locate(locate: str) -> str:
+    """Turn short NL locate into an accessible name for getByRole/getByText."""
+    text = (locate or "").strip()
+    if not text or text.startswith("page.") or "=" in text:
+        return ""
+    if len(text) > 40:
+        return ""
+    cleaned = re.sub(r"(按钮|button|控件|输入框|链接|link)$", "", text, flags=re.I).strip()
+    return cleaned or text
+
+
 def _fill_statement(
     action: dict[str, Any],
     *,
@@ -323,16 +354,14 @@ def _fill_statement(
         return _captcha_fill_statements(action)
     # Username/password heuristics only affect the *value* (env.*), never the locator.
     expr = _value_expr(value, ctx=ctx, username=username, password=password, field_hint=blob)
-    if str(action.get("driver") or "").lower() == "midscene":
-        return f"await agent.aiInput({expr}, {_js(locate or '输入框')});"
-
+    # Prefer Playwright even when explore tagged driver=midscene.
     explore_loc = _explore_page_locator(action)
     if explore_loc:
         if re.search(r"\.(fill|click)\s*\(", explore_loc):
             return f"await {explore_loc};"
         return f"await {explore_loc}.fill({expr});"
 
-    # No explore locator — soft heuristics (last resort only).
+    # No explore locator — soft heuristics (Playwright only; no Midscene fallback).
     if placeholder and not _USER_FIELD.search(placeholder) and not _PASS_FIELD.search(placeholder):
         return f"await page.getByPlaceholder({_js(placeholder)}).fill({expr});"
     if _USER_FIELD.search(blob):
@@ -341,9 +370,28 @@ def _fill_statement(
     if _PASS_FIELD.search(blob):
         name = _label(blob, _PASS_FIELD, "密码")
         return f"await page.getByRole('textbox', {{ name: {_js(name)} }}).fill({expr});"
-    if locate:
-        return f"await agent.aiInput({expr}, {_js(locate)});"
-    return f"await agent.aiInput({expr}, '输入框');"
+    name = str(action.get("name") or "").strip() or _playwright_name_from_locate(locate)
+    if not name:
+        from app.services.ui_automation.ui_midscene_locate import (
+            is_named_control_hint,
+            midscene_locate_hint,
+        )
+
+        hint = midscene_locate_hint(action, action="fill")
+        if is_named_control_hint(hint, action="fill"):
+            name = hint
+    if name:
+        from app.services.ui_automation.ui_runner import sanitize_accessible_name
+
+        return (
+            f"await page.getByRole('textbox', {{ name: {_js(sanitize_accessible_name(name))} }})"
+            f".fill({expr});"
+        )
+    # No durable Playwright locator — Midscene NL fallback
+    from app.services.ui_automation.ui_midscene_locate import midscene_locate_hint
+
+    hint = midscene_locate_hint(action, action="fill")
+    return f"await agent.aiInput({expr}, {_js(hint)});"
 
 
 def _click_statement(action: dict[str, Any]) -> str:
@@ -351,21 +399,28 @@ def _click_statement(action: dict[str, Any]) -> str:
     name = str(action.get("name") or "").strip()
     locate = str(action.get("locate") or "").strip()
     selector = str(action.get("selector") or "").strip()
-    if str(action.get("driver") or "").lower() == "midscene":
-        return f"await agent.aiTap({_js(locate or name or '按钮')});"
-
-    # Prefer explore-grounded locator (cli_locator / role+name / …) by stability.
+    # Prefer explore-grounded locator — ignore driver=midscene short-circuit.
     explore_loc = _explore_page_locator(action)
     if explore_loc:
         if re.search(r"\.(fill|click)\s*\(", explore_loc):
             return f"await {explore_loc};"
         return f"await {explore_loc}.click();"
 
-    # No explore locator — derive from role/name/locate only as fallback.
+    # No explore locator — derive from role/name/locate / Midscene hint as fallback.
+    from app.services.ui_automation.ui_midscene_locate import (
+        is_named_control_hint,
+        midscene_locate_hint,
+    )
+
     if not name and locate:
-        if len(locate) <= 20 and not locate.startswith("page.") and "=" not in locate:
-            cleaned = re.sub(r"(按钮|button|控件)$", "", locate, flags=re.I).strip() or locate
-            name = cleaned
+        derived = _playwright_name_from_locate(locate)
+        if derived and is_named_control_hint(derived, action="click"):
+            name = derived
+            role = role or "button"
+    if not name:
+        hint = midscene_locate_hint(action, action="click")
+        if is_named_control_hint(hint, action="click"):
+            name = hint
             role = role or "button"
     if not name and selector.startswith("role="):
         m = re.match(r"role=([^\s\[]+)(?:\[name=(.+)\])?", selector)
@@ -383,6 +438,13 @@ def _click_statement(action: dict[str, Any]) -> str:
             f"await page.getByRole({_js(role)}, "
             f"{{ name: {_js(sanitize_accessible_name(name))} }}).click();"
         )
+    if name:
+        from app.services.ui_automation.ui_runner import sanitize_accessible_name
+
+        clean = sanitize_accessible_name(name)
+        return (
+            f"await page.getByRole('button', {{ name: {_js(clean)} }}).click();"
+        )
     placeholder = str(action.get("placeholder") or "").strip()
     if placeholder:
         return f"await page.getByPlaceholder({_js(placeholder)}).click();"
@@ -394,9 +456,11 @@ def _click_statement(action: dict[str, Any]) -> str:
         base = _page_locator_expr(selector)
         if base:
             return f"await {base}.click();"
-    if locate:
-        return f"await agent.aiTap({_js(locate)});"
-    return 'await agent.aiTap("按钮");'
+    # No durable Playwright locator — Midscene NL fallback
+    from app.services.ui_automation.ui_midscene_locate import midscene_locate_hint
+
+    hint = midscene_locate_hint(action, action="click")
+    return f"await agent.aiTap({_js(hint)});"
 
 
 def _js_regex_literal(pattern: str) -> str:
@@ -532,12 +596,16 @@ def matrix_to_case_scripts(
                 password=password,
                 start_path=start_path or str(row.get("start_url") or "/"),
             )
-            if needs_auth and code and "// auth:" not in code:
+            if script_has_missing_stable_locator(code):
+                # Fail-loud codegen must not ship as ready
+                ready = False
+                code = ""
+            elif needs_auth and code and "// auth:" not in code:
                 code = (
                     "// auth: reuse storageState from login case (dry-run loads saved auth)\n"
                     + code
                 )
-            if not script_has_assert(code):
+            if code and not script_has_assert(code):
                 # Still emit code; dry-run gate will fail if no assert
                 pass
         cases.append(
@@ -673,15 +741,34 @@ def actions_to_node_script(
         elif kind == "press":
             key = str(raw.get("value") or "Enter")
             locate = str(raw.get("locate") or "")
-            if locate:
+            driver = str(raw.get("driver") or "").lower()
+            if driver == "midscene" and locate:
                 lines.append(f"await agent.aiKeyboardPress({_js(locate)}, {_js(key)});")
+            else:
+                explore_loc = _explore_page_locator(raw)
+                if explore_loc and not re.search(r"\.(fill|click|press)\s*\(", explore_loc):
+                    lines.append(f"await {explore_loc}.press({_js(key)});")
+                else:
+                    lines.append(f"await page.keyboard.press({_js(key)});")
     if not saw_goto:
         lines.insert(0, f"await page.goto({_js(_path_of(start_path))});")
     # Only append submit when explore already recorded a click locate — never hardcode 「提交」.
     if ensure_submit and not saw_click:
         locate = _submit_locate_from_actions(actions)
         if locate:
-            lines.append(f"await agent.aiTap({_js(locate)});")
+            derived = _playwright_name_from_locate(locate)
+            if derived:
+                from app.services.ui_automation.ui_runner import sanitize_accessible_name
+
+                clean = sanitize_accessible_name(derived)
+                lines.append(
+                    f"await page.getByRole('button', {{ name: {_js(clean)} }}).click();"
+                )
+            else:
+                from app.services.ui_automation.ui_midscene_locate import midscene_locate_hint
+
+                hint = midscene_locate_hint({"locate": locate, "reason": locate}, action="click")
+                lines.append(f"await agent.aiTap({_js(hint)});")
     if not lines:
         return ""
     body = "\n".join(f"  {line}" for line in lines)

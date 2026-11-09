@@ -94,7 +94,7 @@ def list_suites(
     if search and search.strip():
         filtered = filtered.filter(UiSuite.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(UiSuite.updated_at.desc(), UiSuite.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(UiSuite.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[UiSuiteOut](items=[_suite_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

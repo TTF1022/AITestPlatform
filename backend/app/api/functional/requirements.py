@@ -214,7 +214,7 @@ def list_requirements(
             )
         ).distinct()
     total = q.count()
-    rows = q.order_by(Requirement.updated_at.desc(), Requirement.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = q.order_by(Requirement.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[RequirementOut](
         items=[_out(r) for r in rows],
         total=total,

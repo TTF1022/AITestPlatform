@@ -29,12 +29,271 @@ def test_ref_helpers():
     assert not is_snapshot_ref_locator('page.locator("#username")')
 
 
+def test_is_captcha_decision_ignores_reason_mentioning_captcha():
+    from app.services.ui_automation.ui_cli_explorer import (
+        _is_captcha_decision,
+        fill_field_kind,
+    )
+
+    # reason mentions 验证码 but field is password / username → not captcha
+    assert not _is_captcha_decision(
+        {
+            "action": "fill",
+            "name": "密码",
+            "selector": "e12",
+            "reason": "账号与验证码已就绪，先补齐密码再登录",
+        }
+    )
+    assert fill_field_kind({"name": "密码", "reason": "验证码已填，补密码"}) == "password"
+    assert not _is_captcha_decision(
+        {
+            "action": "fill",
+            "name": "账号",
+            "selector": "e10",
+            "reason": "填写登录账号，随后继续密码与验证码",
+        }
+    )
+    assert fill_field_kind({"name": "账号", "reason": "随后继续验证码"}) == "username"
+    # real captcha field
+    assert _is_captcha_decision({"action": "fill", "name": "验证码", "selector": "e16"})
+    assert fill_field_kind({"placeholder": "请输入图中字符"}) == "captcha"
+    assert fill_field_kind({"name": "验证码"}) == "captcha"
+
+
 def test_locator_fields_from_snapshot():
     from app.services.ui_automation.ui_cli_explorer import locator_fields_from_snapshot
 
     snap = '- button "新建项目" [ref=e23] [cursor=pointer]\n- textbox "账号" [ref=e12]'
     assert locator_fields_from_snapshot(snap, "e23") == {"role": "button", "name": "新建项目"}
     assert locator_fields_from_snapshot(snap, "ref=e12") == {"role": "textbox", "name": "账号"}
+
+
+def test_locator_fields_from_snapshot_child_text_and_colon():
+    from app.services.ui_automation.ui_cli_explorer import locator_fields_from_snapshot
+
+    snap_colon = '- button [ref=e40]: 保存\n- textbox "账号" [ref=e12]'
+    assert locator_fields_from_snapshot(snap_colon, "e40") == {"role": "button", "name": "保存"}
+
+    snap_child = (
+        '- button [ref=e41] [cursor=pointer]\n'
+        '  - text: "进入项目"\n'
+        '- link "首页" [ref=e1]'
+    )
+    assert locator_fields_from_snapshot(snap_child, "e41") == {
+        "role": "button",
+        "name": "进入项目",
+    }
+
+
+def test_fields_from_dom_attrs_prefer_testid_and_role():
+    from app.services.ui_automation.ui_cli_explorer import _fields_from_dom_attrs
+
+    tid = _fields_from_dom_attrs({"testid": "login-btn", "name": "登录", "role": "button"})
+    assert tid["selector"] == "testid=login-btn"
+    assert "getByTestId" in tid["cli_locator"]
+
+    role = _fields_from_dom_attrs({"role": "button", "name": "file-text 新建项目"})
+    assert role["role"] == "button"
+    assert role["name"] == "新建项目"
+    assert "getByRole" in role["cli_locator"]
+
+
+def test_recover_durable_locator_falls_back_to_eval_then_snapshot():
+    from app.services.ui_automation.ui_cli_explorer import recover_durable_locator
+
+    fake_cli = MagicMock()
+    fake_cli.generate_locator.return_value = ""
+    fake_cli.extract_locator_attrs.return_value = {
+        "role": "button",
+        "name": "新建项目",
+        "testid": "",
+        "placeholder": "",
+    }
+    decision: dict = {"action": "click", "selector": "e23"}
+    expr = recover_durable_locator(fake_cli, "e23", decision)
+    assert "getByRole" in expr
+    assert decision.get("role") == "button"
+    assert decision.get("name") == "新建项目"
+    fake_cli.snapshot.assert_not_called()
+
+    fake_cli2 = MagicMock()
+    fake_cli2.generate_locator.return_value = 'page.locator("e99")'
+    fake_cli2.extract_locator_attrs.return_value = {}
+    fake_cli2.snapshot.return_value = '- button "提交" [ref=e99]'
+    decision2: dict = {"action": "click", "selector": "e99"}
+    expr2 = recover_durable_locator(fake_cli2, "e99", decision2)
+    assert "getByRole" in expr2
+    assert decision2.get("name") == "提交"
+
+
+def test_format_snapshot_action_candidates_includes_suggested_locator():
+    from app.services.ui_automation.ui_cli_explorer import format_snapshot_action_candidates
+
+    text = format_snapshot_action_candidates(
+        '- button "登录" [ref=e2]\n- textbox "账号" [ref=e1]'
+    )
+    assert "建议locator=role=button[name=\"登录\"]" in text
+    assert "[ref=e2]" in text
+
+
+def test_apply_cli_decision_recovers_locator_via_eval():
+    from app.services.ui_automation.ui_cli_explorer import apply_cli_decision
+
+    fake_cli = MagicMock()
+    fake_cli.generate_locator.return_value = ""
+    fake_cli.extract_locator_attrs.return_value = {
+        "role": "button",
+        "name": "登录",
+    }
+    rows, _url = apply_cli_decision(
+        fake_cli,
+        {"action": "click", "selector": "e2"},
+        base_url="https://example.com",
+        url="https://example.com/login",
+        ctx={},
+    )
+    fake_cli.click.assert_called_once()
+    assert rows
+    assert "getByRole" in str(rows[0].get("cli_locator") or "")
+    assert rows[0].get("name") == "登录"
+    assert rows[0].get("driver") != "midscene"
+    assert not str(rows[0].get("selector") or "").startswith("e")
+
+
+def test_apply_cli_decision_named_button_stays_playwright_when_locator_missing():
+    from app.services.ui_automation.ui_cli_explorer import apply_cli_decision
+
+    fake_cli = MagicMock()
+    fake_cli.generate_locator.return_value = ""
+    fake_cli.extract_locator_attrs.return_value = {}
+    fake_cli.snapshot.return_value = "- generic [ref=e2]"
+    logs: list[str] = []
+    rows, _url = apply_cli_decision(
+        fake_cli,
+        {
+            "action": "click",
+            "selector": "e2",
+            "reason": "验证码已识别填入，点击登录按钮提交",
+        },
+        base_url="https://example.com",
+        url="https://example.com/",
+        ctx={},
+        on_log=logs.append,
+    )
+    assert rows
+    # Recoverable button name → Playwright role+name, not midscene promote
+    assert rows[0].get("driver") == "playwright"
+    assert rows[0].get("name") == "登录"
+    assert rows[0].get("role") == "button"
+    assert rows[0].get("locate") == "登录"
+    assert "验证码已识别" not in str(rows[0].get("locate") or "")
+    assert rows[0].get("locator_fallback_midscene") is not True
+    assert not any("Midscene" in m for m in logs)
+    fake_cli.click.assert_called_once()
+
+
+def test_apply_cli_decision_promotes_midscene_for_visual_only_target():
+    from app.services.ui_automation.ui_cli_explorer import apply_cli_decision
+
+    fake_cli = MagicMock()
+    fake_cli.generate_locator.return_value = ""
+    fake_cli.extract_locator_attrs.return_value = {}
+    fake_cli.snapshot.return_value = "- generic [ref=e2]"
+    logs: list[str] = []
+    rows, _url = apply_cli_decision(
+        fake_cli,
+        {
+            "action": "click",
+            "selector": "e2",
+            "reason": "完全没有可识别按钮词的冗长说明" * 3,
+        },
+        base_url="https://example.com",
+        url="https://example.com/",
+        ctx={},
+        on_log=logs.append,
+    )
+    assert rows
+    assert rows[0].get("driver") == "midscene"
+    assert rows[0].get("locate") == "目标按钮"
+    assert rows[0].get("locator_fallback_midscene") is True
+    assert any("Midscene" in m for m in logs)
+    fake_cli.click.assert_called_once()
+
+
+def test_midscene_locate_hint_extracts_from_reason():
+    from app.services.ui_automation.ui_midscene_locate import midscene_locate_hint
+
+    assert (
+        midscene_locate_hint(
+            {"reason": "名称已填写，描述为可选，点击创建提交新建项目"},
+            action="click",
+        )
+        == "创建"
+    )
+    assert (
+        midscene_locate_hint(
+            {"reason": "弹窗字段已填，点击「创 建」提交"},
+            action="click",
+        )
+        == "创 建"
+    )
+    assert (
+        midscene_locate_hint(
+            {
+                "reason": "删除需求二次确认弹窗已出现（「确定删除该需求？」），点击「确 定」完成删除"
+            },
+            action="click",
+        )
+        == "确 定"
+    )
+    assert midscene_locate_hint({"locate": "图表放大按钮"}, action="click") == "图表放大按钮"
+    long_reason = midscene_locate_hint(
+        {"reason": "完全没有可识别按钮词的冗长说明" * 3},
+        action="click",
+    )
+    assert long_reason == "目标按钮"
+    assert len(long_reason) <= 40
+
+
+def test_midscene_locate_hint_curly_quotes_confirm():
+    from app.services.ui_automation.ui_midscene_locate import midscene_locate_hint
+
+    # Ant Design spaced label inside curly quotes previously became aiTap("“确")
+    assert (
+        midscene_locate_hint(
+            {"reason": "编辑需求弹窗中标题已改，点击“确 定”保存修改"},
+            action="click",
+        )
+        == "确 定"
+    )
+    assert (
+        midscene_locate_hint(
+            {"reason": "删除二次确认，点击“确 定”完成删除"},
+            action="click",
+        )
+        == "确 定"
+    )
+    assert (
+        midscene_locate_hint(
+            {"reason": "点击「确 定」保存"},
+            action="click",
+        )
+        == "确 定"
+    )
+    # Refuse scrap locate left over from bad extraction
+    assert (
+        midscene_locate_hint(
+            {"locate": "“确", "reason": "点击「确 定」"},
+            action="click",
+        )
+        == "确 定"
+    )
+    for s in (
+        midscene_locate_hint({"reason": "点击“确 定”完成删除"}, action="click"),
+        midscene_locate_hint({"locate": "“确"}, action="click"),
+    ):
+        assert "“" not in s
+        assert s != "确"
 
 
 def test_compile_cli_trace_prefers_playwright_locators():
@@ -73,7 +332,10 @@ def test_compile_cli_trace_prefers_playwright_locators():
     assert "agent.aiQuery" in code
     assert 'getByPlaceholder("请输入图中字符")' in code  # from trace placeholder
     assert 'getByPlaceholder("验证码")' not in code
-    assert "agent.aiTap" in code
+    # Named midscene locate compiles to getByRole, not aiTap
+    assert "aiTap" not in code
+    assert "图表放大" in code
+    assert "getByRole" in code
     assert "aiAct(" not in code
 
 

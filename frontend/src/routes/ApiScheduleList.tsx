@@ -18,6 +18,7 @@ type Schedule = {
   enabled: boolean
   last_run_at: string | null
   next_run_at: string | null
+  created_at: string
 }
 type Suite = { id: number; name: string }
 type Env = { id: number; name: string; is_default: boolean }
@@ -164,6 +165,12 @@ export default function ApiScheduleList() {
     },
     { title: '下次执行', dataIndex: 'next_run_at', ellipsis: true, render: (v: string | null) => formatBeijing(v) },
     { title: '上次执行', dataIndex: 'last_run_at', ellipsis: true, render: (v: string | null) => formatBeijing(v) },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
+    },
     {
       title: '操作',
       width: 220,

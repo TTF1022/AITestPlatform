@@ -215,7 +215,7 @@ def list_defects(
     total = filtered.count()
     rows = (
         filtered.options(selectinload(Defect.attachments))
-        .order_by(Defect.updated_at.desc(), Defect.id.desc())
+        .order_by(Defect.id.desc())
         .offset((p - 1) * ps)
         .limit(ps)
         .all()

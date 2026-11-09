@@ -102,7 +102,7 @@ def list_sessions(
             AiGenerationSession.project_id == project_id,
             AiGenerationSession.user_id == user.id,
         )
-        .order_by(AiGenerationSession.updated_at.desc())
+        .order_by(AiGenerationSession.id.desc())
         .all()
     )
     return [

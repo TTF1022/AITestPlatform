@@ -98,7 +98,7 @@ def list_projects(
         db.query(Project, ProjectMember.role)
         .join(ProjectMember, ProjectMember.project_id == Project.id)
         .filter(ProjectMember.user_id == user.id)
-        .order_by(Project.updated_at.desc(), Project.id.desc())
+        .order_by(Project.id.desc())
         .all()
     )
     return [_project_list_item(project, role) for project, role in rows]

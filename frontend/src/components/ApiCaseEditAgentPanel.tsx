@@ -1,6 +1,5 @@
 import { SendOutlined } from '@ant-design/icons'
 import {
-  Alert,
   App,
   Button,
   Checkbox,
@@ -19,10 +18,17 @@ import {
   AgentChatCollapseButton,
   useAgentChatCollapsed,
 } from './AgentChatCollapse'
+import AgentPlanWarnings from './AgentPlanWarnings'
 import AgentSessionHistory, {
   type AgentSessionSummary,
 } from './AgentSessionHistory'
 import { useStickToBottom } from '../hooks/useStickToBottom'
+import {
+  readAgentLastSessionId,
+  writeAgentLastSessionId,
+} from '../utils/agentLastSession'
+
+const LAST_SESSION_PREFIX = 'api-case-edit-agent'
 
 type CaseDraft = {
   name?: string
@@ -182,6 +188,8 @@ export default function ApiCaseEditAgentPanel({
   const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [engineExpired, setEngineExpired] = useState(false)
+  /** False until last-session restore attempt finishes for current open cycle. */
+  const [sessionReady, setSessionReady] = useState(false)
   const { collapsed: chatCollapsed, toggleCollapsed: toggleChatCollapsed } = useAgentChatCollapsed(
     Number.isFinite(pid)
       ? `api-case-edit-agent-chat-collapsed:${pid}`
@@ -189,11 +197,13 @@ export default function ApiCaseEditAgentPanel({
   )
 
   const logSeqRef = useRef(0)
+  const fetchGenRef = useRef(0)
 
   const awaiting = session?.status === 'awaiting_confirm' && !engineExpired
   const finished = ['confirmed', 'cancelled', 'error', 'done'].includes(session?.status || '')
-  const canStart = !session || finished
+  const canStart = sessionReady && (!session || finished)
   const canChat = Boolean(awaiting)
+  const restoring = !sessionReady && !session
 
   const revisions = session?.plan?.revisions ?? []
   const snapshotById = useMemo(() => {
@@ -244,13 +254,88 @@ export default function ApiCaseEditAgentPanel({
     setNotices([])
     setEngineExpired(false)
     setSelectedApplyIds([])
+    setCaseIds(caseIdsProp)
+    setSessionReady(true)
+    if (Number.isFinite(pid)) {
+      writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+    }
   }
 
   useEffect(() => {
     if (!open) return
+    const gen = ++fetchGenRef.current
+    setSessionReady(false)
     setCaseIds(caseIdsProp)
-    resetSession()
-    void refreshSessionList()
+    setSession(null)
+    setSessionList([])
+    setLogBubbles([])
+    logSeqRef.current = 0
+    setInput('')
+    setPendingUser(null)
+    setNotices([])
+    setEngineExpired(false)
+    setSelectedApplyIds([])
+    setHistoryLoading(true)
+    ;(async () => {
+      if (!Number.isFinite(pid)) {
+        if (gen === fetchGenRef.current) {
+          setHistoryLoading(false)
+          setSessionReady(true)
+        }
+        return
+      }
+      let list: AgentSessionSummary[] = []
+      try {
+        list = await apiJson<AgentSessionSummary[]>(
+          `/api/v1/projects/${pid}/api-case-edit-agent/sessions`,
+        )
+      } catch {
+        /* ignore */
+      }
+      if (gen !== fetchGenRef.current) return
+      setSessionList(list)
+      setHistoryLoading(false)
+
+      const saved = readAgentLastSessionId(LAST_SESSION_PREFIX, pid)
+      const fallbackId = list[0]?.id ?? null
+      const candidates = [
+        ...(saved != null ? [saved] : []),
+        ...(fallbackId != null && fallbackId !== saved ? [fallbackId] : []),
+      ]
+      for (const targetId of candidates) {
+        if (gen !== fetchGenRef.current) return
+        try {
+          const s = await apiJson<EditSession>(
+            `/api/v1/projects/${pid}/api-case-edit-agent/sessions/${targetId}`,
+          )
+          if (gen !== fetchGenRef.current) return
+          setSession(s)
+          if (s.case_ids?.length) setCaseIds(s.case_ids)
+          setLogBubbles([])
+          logSeqRef.current = 0
+          setNotices([])
+          setPendingUser(null)
+          setEngineExpired(false)
+          for (const ev of s.events || []) {
+            const line = formatEventLine(ev)
+            if (line) {
+              logSeqRef.current += 1
+              setLogBubbles((prev) => [
+                ...prev,
+                { id: `log-${logSeqRef.current}`, role: 'log', content: line },
+              ])
+            }
+          }
+          writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, s.id)
+          break
+        } catch {
+          if (saved === targetId) {
+            writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+          }
+        }
+      }
+      if (gen === fetchGenRef.current) setSessionReady(true)
+    })()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when modal opens / scope changes
   }, [open, caseIdsProp.join(','), pid])
 
@@ -464,8 +549,9 @@ export default function ApiCaseEditAgentPanel({
     }
   }
 
-  async function openHistorySession(id: number) {
-    if (busy || session?.id === id) return
+  async function loadSession(id: number, opts?: { quiet?: boolean; force?: boolean }) {
+    if (!opts?.force && (busy || session?.id === id)) return
+    if (opts?.force && session?.id === id) return
     pinToBottom()
     setBusy(true)
     setHistoryLoading(true)
@@ -481,17 +567,23 @@ export default function ApiCaseEditAgentPanel({
       setSession(s)
       if (s.case_ids?.length) setCaseIds(s.case_ids)
       ingestEvents(s.events || [])
-      if (['confirmed', 'cancelled', 'error', 'done'].includes(s.status)) {
-        pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
-      } else if (s.status === 'awaiting_confirm') {
-        pushNotice('assistant', '已打开历史会话。可继续修改或确认；若操作失败请新开会话。')
+      if (!opts?.quiet) {
+        if (['confirmed', 'cancelled', 'error', 'done'].includes(s.status)) {
+          pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
+        } else if (s.status === 'awaiting_confirm') {
+          pushNotice('assistant', '已打开历史会话。可继续修改或确认；若操作失败请新开会话。')
+        }
       }
     } catch (e) {
-      message.error(errText(e))
+      if (!opts?.quiet) message.error(errText(e))
     } finally {
       setBusy(false)
       setHistoryLoading(false)
     }
+  }
+
+  async function openHistorySession(id: number) {
+    await loadSession(id)
   }
 
   async function deleteHistorySession(id: number) {
@@ -501,8 +593,18 @@ export default function ApiCaseEditAgentPanel({
       await apiJson(`/api/v1/projects/${pid}/api-case-edit-agent/sessions/${id}`, {
         method: 'DELETE',
       })
-      if (session?.id === id) resetSession()
-      await refreshSessionList()
+      const list = await apiJson<AgentSessionSummary[]>(
+        `/api/v1/projects/${pid}/api-case-edit-agent/sessions`,
+      )
+      setSessionList(list)
+      if (session?.id === id) {
+        if (list[0]) {
+          setBusy(false)
+          await loadSession(list[0].id, { quiet: true, force: true })
+          return
+        }
+        resetSession()
+      }
     } catch (e) {
       message.error(errText(e))
     } finally {
@@ -510,7 +612,16 @@ export default function ApiCaseEditAgentPanel({
     }
   }
 
-  const canSend = !busy && !finished && ((canStart && !!input.trim()) || (canChat && !!input.trim()))
+  useEffect(() => {
+    if (!Number.isFinite(pid) || session?.id == null) return
+    writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, session.id)
+  }, [pid, session?.id])
+
+  const canSend =
+    sessionReady &&
+    !busy &&
+    !finished &&
+    ((canStart && !!input.trim()) || (canChat && !!input.trim()))
   const warnings = session?.plan?.warnings || []
 
   const columns: ColumnsType<CaseRevision> = [
@@ -603,20 +714,7 @@ export default function ApiCaseEditAgentPanel({
           {session?.plan?.summary && (
             <p className="api-scenario-agent-summary">{session.plan.summary}</p>
           )}
-          {warnings.length > 0 && (
-            <Alert
-              className="api-scenario-agent-warnings"
-              type="warning"
-              showIcon
-              message={
-                <ul>
-                  {warnings.map((w, i) => (
-                    <li key={i}>{w}</li>
-                  ))}
-                </ul>
-              }
-            />
-          )}
+          <AgentPlanWarnings items={warnings} />
           {revisions.length > 0 ? (
             <Table<CaseRevision>
               size="small"
@@ -728,16 +826,24 @@ export default function ApiCaseEditAgentPanel({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={
-              canStart
-                ? caseIds.length
-                  ? '说明如何批量修改，例如：统一加 Authorization: Bearer {{token}}；断言补 $.code=0'
-                  : '请先勾选用例后再说明修改意图'
-                : canChat
-                  ? '继续修改草稿，例如：去掉异常用例的 Authorization；正向再补 code 断言'
-                  : '当前会话已结束，请点「新会话」'
+              restoring
+                ? '正在恢复上次会话…'
+                : canStart
+                  ? caseIds.length
+                    ? '说明如何批量修改，例如：统一加 Authorization: Bearer {{token}}；断言补 $.code=0'
+                    : '请先勾选用例后再说明修改意图'
+                  : canChat
+                    ? '继续修改草稿，例如：去掉异常用例的 Authorization；正向再补 code 断言'
+                    : '当前会话已结束，请点「新会话」'
             }
             autoSize={{ minRows: 2, maxRows: 5 }}
-            disabled={busy || finished || (!canStart && !canChat) || (canStart && caseIds.length === 0)}
+            disabled={
+              restoring ||
+              busy ||
+              finished ||
+              (!canStart && !canChat) ||
+              (canStart && caseIds.length === 0)
+            }
             variant="borderless"
             onPressEnter={(e) => {
               if (!e.shiftKey) {

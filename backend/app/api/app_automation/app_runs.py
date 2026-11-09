@@ -47,7 +47,7 @@ def list_runs(
     if trigger_type:
         filtered = filtered.filter(AppRun.trigger_type == trigger_type)
     total = filtered.count()
-    rows = filtered.order_by(AppRun.updated_at.desc(), AppRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(AppRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[AppRunOut](
         items=[AppRunOut.model_validate(r) for r in rows],
         total=total,

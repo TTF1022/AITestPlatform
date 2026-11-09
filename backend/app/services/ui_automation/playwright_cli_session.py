@@ -239,6 +239,75 @@ class PlaywrightCliSession:
     def press(self, key: str) -> None:
         self.run("press", key)
 
+    def read_login_field_values(self) -> dict[str, str]:
+        """Read username/password from the live page (accessible name / type / placeholder)."""
+        page = None
+        if self._context is not None:
+            try:
+                pages = list(self._context.pages)
+                if pages:
+                    page = pages[-1]
+            except Exception:  # noqa: BLE001
+                page = None
+        if page is None:
+            return {}
+        try:
+            raw = page.evaluate(
+                """() => {
+                  const userRe = /账号|用户名|username|user\\s*name|^user$/i;
+                  const passRe = /密码|password|passwd|^pwd$/i;
+                  const captchaRe = /验证码|captcha|verify|vcode|图中/i;
+                  let username = '';
+                  let password = '';
+                  const nodes = Array.from(
+                    document.querySelectorAll('input, textarea, [contenteditable="true"]')
+                  );
+                  for (const el of nodes) {
+                    if (!(el instanceof HTMLElement)) continue;
+                    const type = String(el.getAttribute('type') || '').toLowerCase();
+                    if (type === 'hidden' || type === 'submit' || type === 'button') continue;
+                    const labelBits = [
+                      el.getAttribute('aria-label') || '',
+                      el.getAttribute('placeholder') || '',
+                      el.getAttribute('name') || '',
+                      el.id || '',
+                    ];
+                    if (el.id) {
+                      const lab = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                      if (lab) labelBits.push(lab.textContent || '');
+                    }
+                    const blob = labelBits.join(' ');
+                    if (captchaRe.test(blob)) continue;
+                    const value =
+                      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+                        ? String(el.value || '')
+                        : String(el.textContent || '');
+                    if (!value.trim()) continue;
+                    if (type === 'password' || passRe.test(blob)) {
+                      if (!password) password = value;
+                      continue;
+                    }
+                    if (userRe.test(blob) && !username) {
+                      username = value;
+                    }
+                  }
+                  return { username, password };
+                }"""
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("read_login_field_values failed", exc_info=True)
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        user = str(raw.get("username") or "").strip()
+        pwd = str(raw.get("password") or "").strip()
+        if user:
+            out["username"] = user
+        if pwd:
+            out["password"] = pwd
+        return out
+
     def dump_storage_state(self) -> dict[str, Any] | None:
         if self._context is None:
             return None
@@ -247,6 +316,50 @@ class PlaywrightCliSession:
         except Exception:  # noqa: BLE001
             return None
         return state if isinstance(state, dict) else None
+
+    def load_storage_state(self, state: dict[str, Any] | None) -> bool:
+        """Merge cookies (and origins localStorage when possible) into the live CDP context."""
+        if not state or not isinstance(state, dict) or self._context is None:
+            return False
+        ok = False
+        cookies = state.get("cookies")
+        if isinstance(cookies, list) and cookies:
+            try:
+                self._context.add_cookies(cookies)
+                ok = True
+            except Exception:  # noqa: BLE001
+                log.debug("load_storage_state cookies failed", exc_info=True)
+        origins = state.get("origins")
+        if isinstance(origins, list) and origins:
+            try:
+                pages = list(self._context.pages)
+                page = pages[-1] if pages else None
+                if page is not None:
+                    for origin in origins:
+                        if not isinstance(origin, dict):
+                            continue
+                        origin_url = str(origin.get("origin") or "").strip()
+                        items = origin.get("localStorage")
+                        if not origin_url or not isinstance(items, list):
+                            continue
+                        pairs = [
+                            (str(it.get("name") or ""), str(it.get("value") or ""))
+                            for it in items
+                            if isinstance(it, dict) and it.get("name") is not None
+                        ]
+                        if not pairs:
+                            continue
+                        page.evaluate(
+                            """([originUrl, pairs]) => {
+                              if (location.origin !== originUrl) return;
+                              for (const [k, v] of pairs) localStorage.setItem(k, v);
+                            }""",
+                            [origin_url, pairs],
+                        )
+                        ok = True
+            except Exception:  # noqa: BLE001
+                log.debug("load_storage_state origins failed", exc_info=True)
+        return ok
 
     def generate_locator(self, target: str) -> str:
         t = normalize_ref(target) if is_element_ref(target) else target
@@ -258,6 +371,94 @@ class PlaywrightCliSession:
         if is_snapshot_ref_locator(expr):
             return ""
         return expr
+
+    def eval_on_ref(self, expression: str, target: str) -> str:
+        """Run playwright-cli ``eval <expression> <ref>`` and return stdout."""
+        t = normalize_ref(target) if is_element_ref(target) else target
+        return self.run("eval", expression, t)
+
+    def extract_locator_attrs(self, target: str) -> dict[str, str]:
+        """Pull durable locator hints from the live DOM for a snapshot ref.
+
+        Prefer testid / aria-label / placeholder / role+name; climb to a named
+        button/link/textbox ancestor when the clicked node itself is nameless.
+        """
+        import json
+
+        js = (
+            "el => {"
+            "  const roleOf = (node) => {"
+            "    const explicit = (node.getAttribute('role') || '').toLowerCase();"
+            "    if (explicit) return explicit;"
+            "    const tag = (node.tagName || '').toLowerCase();"
+            "    const type = (node.getAttribute('type') || '').toLowerCase();"
+            "    if (tag === 'button' || (tag === 'input' && (type === 'button' || type === 'submit'))) return 'button';"
+            "    if (tag === 'a') return 'link';"
+            "    if (tag === 'input' || tag === 'textarea') return 'textbox';"
+            "    if (tag === 'select') return 'combobox';"
+            "    return 'generic';"
+            "  };"
+            "  const pick = (node) => {"
+            "    if (!node || node.nodeType !== 1) return null;"
+            "    const testid = node.getAttribute('data-testid') || node.getAttribute('data-test-id') || '';"
+            "    const aria = (node.getAttribute('aria-label') || '').trim();"
+            "    const title = (node.getAttribute('title') || '').trim();"
+            "    const placeholder = (node.getAttribute('placeholder') || '').trim();"
+            "    const labelledBy = node.getAttribute('aria-labelledby');"
+            "    let labelled = '';"
+            "    if (labelledBy) {"
+            "      labelled = labelledBy.split(/\\s+/).map((id) => {"
+            "        const n = document.getElementById(id);"
+            "        return n ? (n.innerText || n.textContent || '').trim() : '';"
+            "      }).filter(Boolean).join(' ').trim();"
+            "    }"
+            "    let text = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();"
+            "    if (text.length > 40) text = text.slice(0, 40);"
+            "    const name = (aria || labelled || title || text || '').trim();"
+            "    return {"
+            "      testid, aria, title, placeholder,"
+            "      role: roleOf(node), name,"
+            "      tag: (node.tagName || '').toLowerCase()"
+            "    };"
+            "  };"
+            "  const good = (p) => p && (p.testid || p.placeholder ||"
+            "    (p.name && p.role && p.role !== 'generic'));"
+            "  let cur = el;"
+            "  let fallback = pick(el) || {};"
+            "  for (let i = 0; i < 6 && cur; i++) {"
+            "    const p = pick(cur);"
+            "    if (good(p)) return JSON.stringify(p);"
+            "    if (p && p.name && !fallback.name) fallback = p;"
+            "    cur = cur.parentElement;"
+            "  }"
+            "  return JSON.stringify(fallback);"
+            "}"
+        )
+        try:
+            raw = self.eval_on_ref(js, target)
+        except Exception as ex:  # noqa: BLE001
+            log.info("extract_locator_attrs eval failed: %s", ex)
+            return {}
+        text = (raw or "").strip()
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            return {}
+        try:
+            data = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, str] = {}
+        for key in ("testid", "aria", "title", "placeholder", "role", "name", "tag"):
+            val = data.get(key)
+            if val is None:
+                continue
+            s = str(val).strip()
+            if s:
+                out[key] = s
+        return out
 
     def _shutdown_cdp_browser(self) -> None:
         if self._browser is not None:

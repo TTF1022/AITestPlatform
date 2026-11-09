@@ -19,6 +19,7 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type AppAccount = { name: string; variables: Record<string, string> }
@@ -46,6 +47,7 @@ type AppEnv = {
   default_timeout_ms: number
   step_retries: number
   is_default: boolean
+  created_at: string
   device_tags?: string[]
   use_device_pool?: boolean
 }
@@ -228,6 +230,12 @@ export default function AppEnvList() {
       dataIndex: 'is_default',
       width: 70,
       render: (v: boolean) => (v ? '是' : ''),
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
     },
     {
       title: '操作',

@@ -17,7 +17,7 @@ from app.schemas.api_automation.api_automation import (
     ApiDebugResponse,
     ApiRunOut,
 )
-from app.schemas.page import Page
+from app.schemas.page import BatchDeleteOut, BatchDeleteRequest, Page
 from app.services.api_automation import api_env_secrets
 from app.services.api_automation.api_runner import execute_http_case
 from app.services.api_automation.api_run_executor import execute_api_run
@@ -29,6 +29,8 @@ from app.user_messages import (
     API_DEFINITION_NOT_FOUND,
     API_ENV_BASE_URL_REQUIRED,
     API_ENV_NOT_FOUND,
+    BATCH_DELETE_EMPTY,
+    BATCH_DELETE_LIMIT,
     MANUAL_CASE_NOT_IN_PROJECT,
 )
 
@@ -127,7 +129,7 @@ def list_cases(
     if api_id is not None:
         filtered = filtered.filter(ApiCase.api_id == api_id)
     total = filtered.count()
-    rows = filtered.order_by(ApiCase.updated_at.desc(), ApiCase.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(ApiCase.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiCaseOut](items=[_case_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 
@@ -182,6 +184,42 @@ def _dedupe_case_ids(case_ids: list[int]) -> list[int]:
     if len(out) > 50:
         raise AppError("bad_request", API_CASE_BATCH_LIMIT, status_code=400)
     return out
+
+
+def _dedupe_batch_delete_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ids:
+        cid = int(raw)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cid)
+    if not out:
+        raise AppError("bad_request", BATCH_DELETE_EMPTY, status_code=400)
+    if len(out) > 100:
+        raise AppError("bad_request", BATCH_DELETE_LIMIT, status_code=400)
+    return out
+
+
+@router.post("/batch-delete", response_model=BatchDeleteOut)
+def batch_delete_cases(
+    project_id: int,
+    body: BatchDeleteRequest,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("admin")),
+) -> BatchDeleteOut:
+    ids = _dedupe_batch_delete_ids(body.ids)
+    rows = (
+        db.query(ApiCase)
+        .filter(ApiCase.project_id == project_id, ApiCase.id.in_(ids))
+        .all()
+    )
+    deleted = len(rows)
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return BatchDeleteOut(deleted=deleted)
 
 
 @router.post("/batch-run", response_model=ApiRunOut, status_code=201)

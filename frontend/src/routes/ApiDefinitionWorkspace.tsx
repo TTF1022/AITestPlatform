@@ -26,6 +26,7 @@ import { apiFetch, apiJson, ApiError } from '../api/client'
 import ApiRequestWorkbench from '../components/ApiRequestWorkbench'
 import { useTableScrollY } from '../hooks/useTableScrollY'
 import { methodColor } from '../utils/apiDefinitionTree'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type ModuleNode = {
@@ -49,6 +50,7 @@ type ApiDef = {
   status: string
   source: string
   case_count: number
+  created_at: string
 }
 
 type ApiCase = {
@@ -107,6 +109,8 @@ type ListProps = {
   onOpen: (id: number, tab?: string) => void
   onCreate: () => void
   onDelete: (id: number) => void
+  onBatchDelete: (ids: number[]) => void
+  batchDeleting?: boolean
   projectId: number
 }
 
@@ -127,9 +131,17 @@ function ApiDefinitionTable({
   onOpen,
   onCreate,
   onDelete,
+  onBatchDelete,
+  batchDeleting,
   projectId,
 }: ListProps) {
   const { containerRef, scrollY } = useTableScrollY()
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+
+  useEffect(() => {
+    const idSet = new Set(items.map((i) => i.id))
+    setSelectedIds((prev) => prev.filter((id) => idSet.has(id)))
+  }, [items])
 
   const columns: ColumnsType<ApiDef> = [
     {
@@ -173,6 +185,12 @@ function ApiDefinitionTable({
       render: (s: string) => (s === 'openapi' ? '文档同步' : '手工'),
     },
     {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
+    },
+    {
       title: '操作',
       width: 200,
       render: (_: unknown, row: ApiDef) => (
@@ -213,6 +231,15 @@ function ApiDefinitionTable({
           <Button type="primary" onClick={onCreate}>
             新建接口
           </Button>
+          <Popconfirm
+            title={`确定删除选中的 ${selectedIds.length} 个接口定义？（关联用例会解除绑定）`}
+            disabled={selectedIds.length === 0}
+            onConfirm={() => onBatchDelete(selectedIds)}
+          >
+            <Button danger disabled={selectedIds.length === 0} loading={batchDeleting}>
+              批量删除{selectedIds.length > 0 ? `（${selectedIds.length}）` : ''}
+            </Button>
+          </Popconfirm>
           <Input.Search
             allowClear
             placeholder="搜索名称/路径"
@@ -251,6 +278,10 @@ function ApiDefinitionTable({
           loading={loading}
           columns={columns}
           dataSource={items}
+          rowSelection={{
+            selectedRowKeys: selectedIds,
+            onChange: (keys) => setSelectedIds(keys.map((k) => Number(k))),
+          }}
           onRow={(row: ApiDef) => ({
             onClick: () => onOpen(row.id),
             style: { cursor: 'pointer' },
@@ -531,6 +562,23 @@ export default function ApiDefinitionWorkspace() {
     onError: (e) => message.error(errText(e)),
   })
 
+  const removeDefBatch = useMutation({
+    mutationFn: async (ids: number[]) =>
+      apiJson<{ deleted: number }>(`/api/v1/projects/${pid}/api-definitions/batch-delete`, {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      }),
+    onSuccess: (res, ids) => {
+      qc.invalidateQueries({ queryKey: ['api-definitions', pid] })
+      qc.invalidateQueries({ queryKey: ['api-definition', pid] })
+      if (selectedApiId != null && ids.includes(selectedApiId)) {
+        setSearchParams({}, { replace: true })
+      }
+      message.success(`已删除 ${res.deleted} 个接口`)
+    },
+    onError: (e) => message.error(errText(e)),
+  })
+
   const caseCols: ColumnsType<ApiCase> = [
     { title: 'ID', dataIndex: 'id', width: 70 },
     { title: '名称', dataIndex: 'name', ellipsis: true },
@@ -648,6 +696,8 @@ export default function ApiDefinitionWorkspace() {
           onOpen={selectApi}
           onCreate={openCreate}
           onDelete={(id) => removeDef.mutate(id)}
+          onBatchDelete={(ids) => removeDefBatch.mutate(ids)}
+          batchDeleting={removeDefBatch.isPending}
         />
         {createModal}
       </>

@@ -268,17 +268,20 @@ def wait_user_confirm(state: ScenarioAgentState) -> dict[str, Any]:
     }
 
 
-def materialize_suite(state: ScenarioAgentState, *, db: Session) -> dict[str, Any]:
-    if state.get("error"):
-        return {}
-    if state.get("user_decision") != "confirm":
-        _log(state, "materialize_suite", "用户取消，跳过落库")
-        return {"suite_id": None}
-    _log(state, "materialize_suite", "开始按接口写入场景步骤（内嵌请求，不绑定用例）")
-    plan = state.get("plan") or {}
-    def_steps = normalize_definition_steps(plan.get("steps") if isinstance(plan.get("steps"), list) else None)
-    project_id = int(state["project_id"])
-    user_id = int(state["user_id"])
+def build_runtime_steps_from_plan(
+    plan: dict[str, Any] | None,
+    *,
+    project_id: int,
+    db: Session,
+) -> list[dict[str, Any]]:
+    """Materialize plan steps into inline suite requests without writing to DB.
+
+    Raises ValueError when a referenced definition is missing.
+    """
+    plan = plan if isinstance(plan, dict) else {}
+    def_steps = normalize_definition_steps(
+        plan.get("steps") if isinstance(plan.get("steps"), list) else None
+    )
     runtime_steps: list[dict[str, Any]] = []
 
     for s in def_steps:
@@ -289,7 +292,7 @@ def materialize_suite(state: ScenarioAgentState, *, db: Session) -> dict[str, An
             .first()
         )
         if definition is None:
-            return {"error": f"接口 #{def_id} 不存在", "suite_id": None}
+            raise ValueError(f"接口 #{def_id} 不存在")
 
         payload = def_svc.definition_to_step_payload(definition)
         consume = s.get("consume_hints") if isinstance(s.get("consume_hints"), list) else []
@@ -322,18 +325,11 @@ def materialize_suite(state: ScenarioAgentState, *, db: Session) -> dict[str, An
             "on_fail": s.get("on_fail") or "end",
             "rationale": s.get("rationale"),
         }
-        # keep plan-level data-flow hints for audit / UI after confirm
         if hints:
             step_row["extract_hints"] = [str(x) for x in hints if str(x or "").strip()]
         if consume:
             step_row["consume_hints"] = consume
         runtime_steps.append(step_row)
-        _log(
-            state,
-            "materialize_suite",
-            f"步骤 {s['id']} ← 接口 #{def_id} {definition.method} {definition.path}"
-            f" 产出={hints or []} 消费={len(consume)}",
-        )
 
     steps = normalize_steps(runtime_steps, None)
     by_id = {str(x["id"]): x for x in runtime_steps}
@@ -345,6 +341,35 @@ def materialize_suite(state: ScenarioAgentState, *, db: Session) -> dict[str, An
             st["extract_hints"] = extra["extract_hints"]
         if extra.get("consume_hints"):
             st["consume_hints"] = extra["consume_hints"]
+    return steps
+
+
+def materialize_suite(state: ScenarioAgentState, *, db: Session) -> dict[str, Any]:
+    if state.get("error"):
+        return {}
+    if state.get("user_decision") != "confirm":
+        _log(state, "materialize_suite", "用户取消，跳过落库")
+        return {"suite_id": None}
+    _log(state, "materialize_suite", "开始按接口写入场景步骤（内嵌请求，不绑定用例）")
+    plan = state.get("plan") or {}
+    project_id = int(state["project_id"])
+    user_id = int(state["user_id"])
+    try:
+        steps = build_runtime_steps_from_plan(plan, project_id=project_id, db=db)
+    except ValueError as e:
+        return {"error": str(e), "suite_id": None}
+
+    for st in steps:
+        hints = st.get("extract_hints") or []
+        consume = st.get("consume_hints") or []
+        _log(
+            state,
+            "materialize_suite",
+            f"步骤 {st.get('id')} ← 接口 #{st.get('definition_id')} "
+            f"{st.get('method')} {st.get('path')}"
+            f" 产出={hints or []} 消费={len(consume) if isinstance(consume, list) else 0}",
+        )
+
     title = str(plan.get("title") or "AI 接口场景")[:512]
     summary = str(plan.get("summary") or "")
     row = ApiSuite(

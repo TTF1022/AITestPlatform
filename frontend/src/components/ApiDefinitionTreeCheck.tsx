@@ -84,8 +84,12 @@ export default function ApiDefinitionTreeCheck({
         height,
       }
 
+  const rootClassName = [className, disabled ? 'api-definition-tree-check is-readonly' : 'api-definition-tree-check']
+    .filter(Boolean)
+    .join(' ')
+
   return (
-    <div className={className} style={rootStyle}>
+    <div className={rootClassName} style={rootStyle}>
       {title ? (
         <div
           style={{
@@ -118,7 +122,6 @@ export default function ApiDefinitionTreeCheck({
           <Tree
             checkable
             selectable={false}
-            disabled={disabled}
             treeData={treeData}
             checkedKeys={checkedKeys}
             expandedKeys={expandedKeys}

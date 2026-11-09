@@ -69,6 +69,11 @@ def build_html_report(
             f"<li style='color:{'#389e0d' if a.get('ok') else '#cf1322'}'>{html.escape(str(a.get('detail') or a.get('type')))}</li>"
             for a in (st.get("assertion_results_json") or [])
         )
+        extracts_raw = st.get("extract_results_json") if isinstance(st.get("extract_results_json"), dict) else {}
+        extracts = "".join(
+            f"<li><code>{html.escape(str(k))}</code> = {html.escape(str(v))}</li>"
+            for k, v in extracts_raw.items()
+        ) or "<li>—</li>"
         body = html.escape((st.get("response_body_text") or "")[:4000])
         rows.append(
             f"""
@@ -79,8 +84,9 @@ def build_html_report(
               <td>{st.get('response_status') or ''}</td>
               <td>{st.get('duration_ms') or ''}</td>
               <td><ul>{asserts}</ul></td>
+              <td><ul>{extracts}</ul></td>
             </tr>
-            <tr><td colspan="6"><pre style="white-space:pre-wrap;font-size:12px">{body}</pre></td></tr>
+            <tr><td colspan="7"><pre style="white-space:pre-wrap;font-size:12px">{body}</pre></td></tr>
             """
         )
     summary_txt = html.escape(str(summary or {}))
@@ -97,7 +103,7 @@ th{{background:#fafafa;text-align:left}}
 <p>project={project_id} · status=<b>{html.escape(status)}</b></p>
 <p>summary: {summary_txt}</p>
 <table>
-<thead><tr><th>#</th><th>Case</th><th>Status</th><th>HTTP</th><th>ms</th><th>Assertions</th></tr></thead>
+<thead><tr><th>#</th><th>Case</th><th>Status</th><th>HTTP</th><th>ms</th><th>Assertions</th><th>Extracts</th></tr></thead>
 <tbody>{''.join(rows)}</tbody>
 </table>
 </body></html>

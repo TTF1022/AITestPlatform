@@ -112,7 +112,30 @@ def _llm_plan() -> dict:
     }
 
 
-def _fake_repair_explore(*, status: str = "awaiting_confirm", script: str = _FIXED, error: str = ""):
+def _triage(
+    category: str,
+    *,
+    summary: str = "归因摘要",
+    likely_causes: list[str] | None = None,
+    warnings: list[str] | None = None,
+    evidence_sufficient: bool = True,
+) -> dict:
+    return {
+        "category": category,
+        "summary": summary,
+        "likely_causes": likely_causes or ["测试原因"],
+        "warnings": warnings or [],
+        "evidence_sufficient": evidence_sufficient,
+    }
+
+
+def _fake_repair_explore(
+    *,
+    status: str = "awaiting_confirm",
+    script: str = _FIXED,
+    error: str = "",
+    case_scripts: list | None = None,
+):
     def fake_explore(db, session_id: int) -> None:
         from app.services.api_automation.api_scenario_events import get_event_bus
 
@@ -120,6 +143,8 @@ def _fake_repair_explore(*, status: str = "awaiting_confirm", script: str = _FIX
         assert row is not None
         plan = dict(row.plan_json) if isinstance(row.plan_json, dict) else {}
         plan["explore_report"] = {"last_url": "http://localhost:5173/"}
+        if case_scripts is not None:
+            plan["case_scripts"] = case_scripts
         row.plan_json = plan
         row.playwright_code = script
         row.status = status
@@ -135,8 +160,16 @@ def _fake_repair_explore(*, status: str = "awaiting_confirm", script: str = _FIX
 
 
 @contextmanager
-def repair_explore(*, status: str = "awaiting_confirm", script: str = _FIXED, error: str = ""):
-    agent_api.set_explore_runner(_fake_repair_explore(status=status, script=script, error=error))
+def repair_explore(
+    *,
+    status: str = "awaiting_confirm",
+    script: str = _FIXED,
+    error: str = "",
+    case_scripts: list | None = None,
+):
+    agent_api.set_explore_runner(
+        _fake_repair_explore(status=status, script=script, error=error, case_scripts=case_scripts)
+    )
     try:
         yield
     finally:
@@ -173,6 +206,8 @@ def test_ui_run_fix_starts_exploring_then_suggests(mock_llm, monkeypatch):
         assert row is not None
         assert row.plan_json.get("_repair_fix_id") == body["id"]
         assert row.plan_json.get("_repair_case_id") == case_id
+        assert row.plan_json.get("engine") == "midscene"
+        assert row.plan_json.get("_max_steps") == 15
         row.status = "awaiting_confirm"
         row.playwright_code = _FIXED
         db.commit()
@@ -183,6 +218,8 @@ def test_ui_run_fix_starts_exploring_then_suggests(mock_llm, monkeypatch):
     assert polled.status_code == 200, polled.text
     ready = polled.json()
     assert ready["status"] == "awaiting_confirm"
+    assert ready["plan"]["apply_mode"] == "replace"
+    assert ready["plan"]["recommended_action"] == "explore_repair"
     assert "waitForURL" in (ready["plan"]["suggested_script"] or "")
     assert ready["plan"]["suggested_script"].strip() == _FIXED.strip()
 
@@ -235,9 +272,62 @@ def test_ui_run_fix_explore_error(mock_llm, monkeypatch):
     with repair_explore(status="error", script="", error="页面打不开"):
         started = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
     assert started.status_code == 201, started.text
-    assert started.json()["status"] == "error"
-    assert "页面打不开" in started.json()["error_message"]
-    assert started.json()["plan"] is None
+    body = started.json()
+    assert body["status"] == "error"
+    assert body["error_message"].startswith("探索失败")
+    assert "页面打不开" in body["error_message"]
+    assert body["plan"] is None
+    assert mock_llm.call_count == 1  # triage only
+
+
+@patch("app.services.ui_automation.ui_run_fix.llm_json")
+def test_ui_run_fix_explore_unready_scripts_skips_suggest(mock_llm, monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    _user("uifix_unready", "p")
+    tok = _login("uifix_unready", "p")
+    pid = _project(tok, "UiFixUnready")
+    _case_id, run_id = _setup_failed_run(tok, pid)
+    mock_llm.return_value = _llm_plan()
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    with repair_explore(
+        status="awaiting_confirm",
+        script=_FIXED,
+        case_scripts=[{"case_name": "场景", "ready": False, "code": ""}],
+    ):
+        started = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["status"] == "error"
+    assert body["error_message"].startswith("探索失败")
+    assert body["plan"] is None
+    assert mock_llm.call_count == 1  # triage only
+
+
+@patch("app.services.ui_automation.ui_run_fix.llm_json")
+def test_ui_run_fix_explore_session_error_message_skips_suggest(mock_llm, monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    _user("uifix_errmsg", "p")
+    tok = _login("uifix_errmsg", "p")
+    pid = _project(tok, "UiFixErrMsg")
+    _case_id, run_id = _setup_failed_run(tok, pid)
+    mock_llm.return_value = _llm_plan()
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    with repair_explore(
+        status="awaiting_confirm",
+        script=_FIXED,
+        error="探索未产生可执行脚本",
+    ):
+        started = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["status"] == "error"
+    assert body["error_message"].startswith("探索失败")
+    assert body["plan"] is None
+    assert mock_llm.call_count == 1  # triage only
 
 
 @patch("app.services.ui_automation.ui_run_fix.llm_json")
@@ -377,6 +467,129 @@ def test_ui_run_fix_rejects_passed_run(monkeypatch):
     h = {"Authorization": f"Bearer {tok}"}
     r = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
     assert r.status_code == 400
+
+
+@patch("app.services.ui_automation.ui_run_fix.llm_json")
+def test_ui_run_fix_auth_env_advice_no_explore(mock_llm, monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    _user("uifix_auth", "p")
+    tok = _login("uifix_auth", "p")
+    pid = _project(tok, "UiFixAuth")
+    case_id, run_id = _setup_failed_run(tok, pid)
+    mock_llm.return_value = _triage(
+        "auth_env",
+        summary="登录态失效",
+        likely_causes=["storage_state 过期"],
+        warnings=["请重新登录环境账号"],
+    )
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    with repair_explore():
+        started = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["status"] == "awaiting_confirm"
+    assert body["explore_session_id"] is None
+    assert body["plan"]["category"] == "auth_env"
+    assert body["plan"]["apply_mode"] == "none"
+    assert body["plan"]["recommended_action"] == "fix_env"
+    assert body["plan"]["suggested_script"] == _SCRIPT
+    applied = client.post(
+        f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix/{body['id']}/confirm",
+        headers=h,
+        json={"action": "confirm", "apply_patch": True, "rerun": False},
+    )
+    assert applied.status_code == 200, applied.text
+    assert "不修改脚本" in applied.json()["patch_message"]
+    saved = client.get(f"/api/v1/projects/{pid}/ui-cases/{case_id}", headers=h)
+    assert saved.json()["script"] == _SCRIPT
+    assert mock_llm.call_count == 1
+
+
+@patch("app.services.ui_automation.ui_run_fix.llm_json")
+def test_ui_run_fix_assertion_patch_writes(mock_llm, monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    _user("uifix_patch", "p")
+    tok = _login("uifix_patch", "p")
+    pid = _project(tok, "UiFixPatch")
+    case_id, run_id = _setup_failed_run(tok, pid)
+    old_frag = "await expect(page).not.toHaveURL(/\\/(login|signin)\\/?$/i);"
+    new_frag = (
+        "await page.getByRole('button', { name: '登录' }).click();\n"
+        "  await expect(page).not.toHaveURL(/\\/(login|signin)\\/?$/i);"
+    )
+    mock_llm.side_effect = [
+        _triage("assertion_mismatch", summary="断言时机不对"),
+        {
+            "changes": ["点击登录后再断言"],
+            "suggested_patches": [
+                {"kind": "replace", "old": old_frag, "new": new_frag, "rationale": "先点登录"}
+            ],
+            "warnings": [],
+        },
+    ]
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    with repair_explore():
+        started = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["status"] == "awaiting_confirm"
+    assert body["explore_session_id"] is None
+    assert body["plan"]["apply_mode"] == "patch"
+    assert body["plan"]["category"] == "assertion_mismatch"
+    assert body["plan"]["suggested_patches"]
+    assert "getByRole" in body["plan"]["suggested_script"]
+    applied = client.post(
+        f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix/{body['id']}/confirm",
+        headers=h,
+        json={"action": "confirm", "apply_patch": True, "rerun": False},
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["patch_message"].startswith("已写入")
+    saved = client.get(f"/api/v1/projects/{pid}/ui-cases/{case_id}", headers=h)
+    assert "getByRole" in saved.json()["script"]
+    assert mock_llm.call_count == 2
+
+
+@patch("app.services.ui_automation.ui_run_fix.llm_json")
+def test_ui_run_fix_patch_miss_falls_back_to_explore(mock_llm, monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    _user("uifix_miss", "p")
+    tok = _login("uifix_miss", "p")
+    pid = _project(tok, "UiFixMiss")
+    _case_id, run_id = _setup_failed_run(tok, pid)
+    mock_llm.side_effect = [
+        _triage("locator_drift", summary="按钮文案变了"),
+        {
+            "changes": ["改 locator"],
+            "suggested_patches": [
+                {
+                    "kind": "replace",
+                    "old": "this-fragment-does-not-exist-in-script",
+                    "new": "x",
+                    "rationale": "坏 patch",
+                }
+            ],
+            "warnings": [],
+        },
+        _llm_plan(),
+    ]
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    with repair_explore():
+        started = client.post(f"/api/v1/projects/{pid}/ui-runs/{run_id}/ai-fix", headers=h, json={})
+    assert started.status_code == 201, started.text
+    body = started.json()
+    assert body["status"] == "awaiting_confirm"
+    assert body["explore_session_id"]
+    assert body["plan"]["apply_mode"] == "replace"
+    assert body["plan"]["recommended_action"] == "explore_repair"
+    assert body["plan"]["suggested_script"].strip() == _FIXED.strip()
+    assert mock_llm.call_count == 3
 
 
 def test_execute_node_script_maps_expect_failure_and_screenshot():

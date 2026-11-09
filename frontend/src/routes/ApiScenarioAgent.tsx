@@ -1,6 +1,5 @@
 import { ApiOutlined, SendOutlined } from '@ant-design/icons'
 import {
-  Alert,
   App,
   Badge,
   Button,
@@ -12,19 +11,29 @@ import {
   Typography,
 } from 'antd'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { apiJson, apiSse, ApiError, type SseEvent } from '../api/client'
 import {
   AgentChatCollapseButton,
   useAgentChatCollapsed,
 } from '../components/AgentChatCollapse'
+import AgentPlanWarnings from '../components/AgentPlanWarnings'
 import AgentSessionHistory, {
   type AgentSessionSummary,
 } from '../components/AgentSessionHistory'
+import ApiAgentRequestDetailDrawer, {
+  type ApiAgentRequestDetail,
+} from '../components/ApiAgentRequestDetailDrawer'
 import ApiDefinitionTreeCheck from '../components/ApiDefinitionTreeCheck'
 import { useStickToBottom } from '../hooks/useStickToBottom'
+import {
+  readAgentLastSessionId,
+  writeAgentLastSessionId,
+} from '../utils/agentLastSession'
 import PageBanner from './PageBanner'
+
+const LAST_SESSION_PREFIX = 'api-scenario-agent'
 type ApiDef = {
   id: number
   name: string
@@ -164,11 +173,65 @@ function methodClass(method: string): string {
   return `api-scenario-agent-method api-scenario-agent-method--${m || 'other'}`
 }
 
-function PlanStepCard({ step }: { step: SuiteStep }) {
+type PreviewStep = ApiAgentRequestDetail & { id: string }
+
+function PlanStepCard({
+  step,
+  loadPreviewSteps,
+}: {
+  step: SuiteStep
+  loadPreviewSteps: () => Promise<PreviewStep[]>
+}) {
+  const { message } = App.useApp()
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [preview, setPreview] = useState<PreviewStep | null>(null)
   const extracts = (step.extract_hints || []).filter(Boolean)
   const consumes = step.consume_hints || []
   const assertions = step.assertions || []
   const showWhen = Boolean(step.when?.op)
+
+  const openDetail = async () => {
+    setDetailOpen(true)
+    setDetailLoading(true)
+    try {
+      const steps = await loadPreviewSteps()
+      const matched = steps.find((s) => s.id === step.id) || null
+      setPreview(
+        matched || {
+          id: step.id,
+          name: stepTitle(step),
+          method: step.method,
+          path: step.path,
+          assertions: step.assertions,
+          extract_hints: step.extract_hints,
+          consume_hints: step.consume_hints,
+          when: step.when,
+          on_pass: step.on_pass,
+          on_fail: step.on_fail,
+          rationale: step.rationale,
+        },
+      )
+    } catch (ex) {
+      message.error(errText(ex))
+      setPreview({
+        id: step.id,
+        name: stepTitle(step),
+        method: step.method,
+        path: step.path,
+        assertions: step.assertions,
+        extract_hints: step.extract_hints,
+        consume_hints: step.consume_hints,
+        when: step.when,
+        on_pass: step.on_pass,
+        on_fail: step.on_fail,
+        rationale: step.rationale,
+      })
+    } finally {
+      setDetailLoading(false)
+    }
+  }
+
   return (
     <article className="api-scenario-agent-step">
       <header className="api-scenario-agent-step-head">
@@ -178,6 +241,14 @@ function PlanStepCard({ step }: { step: SuiteStep }) {
           <span>成功 → {step.on_pass || '—'}</span>
           <span>失败 → {step.on_fail || '—'}</span>
         </span>
+        <Button
+          type="link"
+          size="small"
+          onClick={() => void openDetail()}
+          style={{ marginLeft: 'auto' }}
+        >
+          查看详情
+        </Button>
       </header>
       <div className="api-scenario-agent-step-endpoint">
         {step.method ? <span className={methodClass(step.method)}>{step.method}</span> : null}
@@ -247,6 +318,23 @@ function PlanStepCard({ step }: { step: SuiteStep }) {
           </div>
         ) : null}
       </dl>
+      <ApiAgentRequestDetailDrawer
+        detail={
+          preview
+            ? {
+                ...preview,
+                name: preview.name || stepTitle(step),
+              }
+            : null
+        }
+        fallbackMethod={step.method}
+        fallbackPath={step.path}
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+        title={stepTitle(step)}
+        scenarioExtras
+        loading={detailLoading}
+      />
     </article>
   )
 }
@@ -275,11 +363,14 @@ export default function ApiScenarioAgent() {
   const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [engineExpired, setEngineExpired] = useState(false)
+  /** False until last-session restore attempt finishes for current project. */
+  const [sessionReady, setSessionReady] = useState(false)
   const { collapsed: chatCollapsed, toggleCollapsed: toggleChatCollapsed } = useAgentChatCollapsed(
     Number.isFinite(pid) ? `api-agent-chat-collapsed:${pid}` : 'api-agent-chat-collapsed',
   )
 
   const logSeqRef = useRef(0)
+  const fetchGenRef = useRef(0)
 
   const definitions = useQuery({
     queryKey: ['api-definitions', pid, 'scenario-agent'],
@@ -292,8 +383,9 @@ export default function ApiScenarioAgent() {
   const finished =
     session != null &&
     (engineExpired || ['confirmed', 'cancelled', 'error', 'done'].includes(session.status))
-  const canStart = !session && !busy
+  const canStart = !session && !busy && sessionReady
   const canChat = awaiting
+  const restoring = !sessionReady && !session
 
   async function refreshSessionList() {
     if (!Number.isFinite(pid)) return
@@ -305,23 +397,70 @@ export default function ApiScenarioAgent() {
 
   useEffect(() => {
     if (!Number.isFinite(pid)) return
-    let cancelled = false
+    const gen = ++fetchGenRef.current
+    setSessionReady(false)
+    setSession(null)
+    setSessionList([])
+    setLogBubbles([])
+    logSeqRef.current = 0
+    setNotices([])
+    setPendingUser(null)
+    setInput('')
+    setEngineExpired(false)
+    setHistoryLoading(true)
     ;(async () => {
-      setHistoryLoading(true)
+      let list: AgentSessionSummary[] = []
       try {
-        const list = await apiJson<AgentSessionSummary[]>(
+        list = await apiJson<AgentSessionSummary[]>(
           `/api/v1/projects/${pid}/api-scenario-agent/sessions`,
         )
-        if (!cancelled) setSessionList(list)
       } catch {
         /* list is best-effort on mount */
-      } finally {
-        if (!cancelled) setHistoryLoading(false)
       }
+      if (gen !== fetchGenRef.current) return
+      setSessionList(list)
+      setHistoryLoading(false)
+
+      const saved = readAgentLastSessionId(LAST_SESSION_PREFIX, pid)
+      const fallbackId = list[0]?.id ?? null
+      const candidates = [
+        ...(saved != null ? [saved] : []),
+        ...(fallbackId != null && fallbackId !== saved ? [fallbackId] : []),
+      ]
+      for (const targetId of candidates) {
+        if (gen !== fetchGenRef.current) return
+        try {
+          const s = await apiJson<ScenarioSession>(
+            `/api/v1/projects/${pid}/api-scenario-agent/sessions/${targetId}`,
+          )
+          if (gen !== fetchGenRef.current) return
+          setSession(s)
+          if (s.candidate_definition_ids?.length) setDefIds(s.candidate_definition_ids)
+          setLogBubbles([])
+          logSeqRef.current = 0
+          setNotices([])
+          setPendingUser(null)
+          setEngineExpired(false)
+          for (const ev of s.events || []) {
+            const line = formatEventLine(ev)
+            if (line) {
+              logSeqRef.current += 1
+              setLogBubbles((prev) => [
+                ...prev,
+                { id: `log-${logSeqRef.current}`, role: 'log', content: line },
+              ])
+            }
+          }
+          writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, s.id)
+          break
+        } catch {
+          if (saved === targetId) {
+            writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+          }
+        }
+      }
+      if (gen === fetchGenRef.current) setSessionReady(true)
     })()
-    return () => {
-      cancelled = true
-    }
   }, [pid])
 
   const displayMessages = useMemo(() => {
@@ -532,10 +671,15 @@ export default function ApiScenarioAgent() {
     setPendingUser(null)
     setNotices([])
     setEngineExpired(false)
+    setSessionReady(true)
+    if (Number.isFinite(pid)) {
+      writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+    }
   }
 
-  async function openHistorySession(id: number) {
-    if (busy || session?.id === id) return
+  async function loadSession(id: number, opts?: { quiet?: boolean; force?: boolean }) {
+    if (!opts?.force && (busy || session?.id === id)) return
+    if (opts?.force && session?.id === id) return
     pinToBottom()
     setBusy(true)
     setHistoryLoading(true)
@@ -551,20 +695,26 @@ export default function ApiScenarioAgent() {
       setSession(s)
       if (s.candidate_definition_ids?.length) setDefIds(s.candidate_definition_ids)
       ingestEvents(s.events || [])
-      if (['confirmed', 'cancelled', 'error', 'done'].includes(s.status)) {
-        pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
-      } else if (s.status === 'awaiting_confirm') {
-        pushNotice(
-          'assistant',
-          '已打开历史会话。可继续修改或确认；若操作失败请新开会话。',
-        )
+      if (!opts?.quiet) {
+        if (['confirmed', 'cancelled', 'error', 'done'].includes(s.status)) {
+          pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
+        } else if (s.status === 'awaiting_confirm') {
+          pushNotice(
+            'assistant',
+            '已打开历史会话。可继续修改或确认；若操作失败请新开会话。',
+          )
+        }
       }
     } catch (e) {
-      message.error(errText(e))
+      if (!opts?.quiet) message.error(errText(e))
     } finally {
       setBusy(false)
       setHistoryLoading(false)
     }
+  }
+
+  async function openHistorySession(id: number) {
+    await loadSession(id)
   }
 
   async function deleteHistorySession(id: number) {
@@ -574,8 +724,18 @@ export default function ApiScenarioAgent() {
       await apiJson(`/api/v1/projects/${pid}/api-scenario-agent/sessions/${id}`, {
         method: 'DELETE',
       })
-      if (session?.id === id) resetSession()
-      await refreshSessionList()
+      const list = await apiJson<AgentSessionSummary[]>(
+        `/api/v1/projects/${pid}/api-scenario-agent/sessions`,
+      )
+      setSessionList(list)
+      if (session?.id === id) {
+        if (list[0]) {
+          setBusy(false)
+          await loadSession(list[0].id, { quiet: true, force: true })
+          return
+        }
+        resetSession()
+      }
     } catch (e) {
       message.error(errText(e))
     } finally {
@@ -583,9 +743,38 @@ export default function ApiScenarioAgent() {
     }
   }
 
+  useEffect(() => {
+    if (!Number.isFinite(pid) || session?.id == null) return
+    writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, session.id)
+  }, [pid, session?.id])
+
   const planSteps = session?.plan?.steps ?? []
+  const previewCacheRef = useRef<{
+    sessionId: number
+    planKey: string
+    steps: PreviewStep[]
+  } | null>(null)
+  const planKey = useMemo(
+    () => JSON.stringify(session?.plan?.steps ?? null),
+    [session?.plan?.steps],
+  )
+
+  const loadPreviewSteps = useCallback(async (): Promise<PreviewStep[]> => {
+    if (!session?.id) throw new Error('无会话')
+    const cached = previewCacheRef.current
+    if (cached && cached.sessionId === session.id && cached.planKey === planKey) {
+      return cached.steps
+    }
+    const res = await apiJson<{ steps: PreviewStep[] }>(
+      `/api/v1/projects/${pid}/api-scenario-agent/sessions/${session.id}/preview-steps`,
+    )
+    const steps = res.steps || []
+    previewCacheRef.current = { sessionId: session.id, planKey, steps }
+    return steps
+  }, [pid, session?.id, planKey])
+
   const canSend =
-    !busy && !finished && (canStart || (canChat && !!input.trim()))
+    sessionReady && !busy && !finished && (canStart || (canChat && !!input.trim()))
 
   const apiPicker = (
     <div className="api-scenario-agent-picker api-scenario-agent-picker--tree">
@@ -658,24 +847,11 @@ export default function ApiScenarioAgent() {
                 })}
               </div>
             )}
-            {(session?.plan?.warnings?.length ?? 0) > 0 && (
-              <Alert
-                className="api-scenario-agent-warnings"
-                type="warning"
-                showIcon
-                message={
-                  <ul>
-                    {session?.plan?.warnings?.map((w, i) => (
-                      <li key={i}>{w}</li>
-                    ))}
-                  </ul>
-                }
-              />
-            )}
+            <AgentPlanWarnings items={session?.plan?.warnings || []} />
             {planSteps.length > 0 ? (
               <div className="api-scenario-agent-steps">
                 {planSteps.map((s) => (
-                  <PlanStepCard key={s.id} step={s} />
+                  <PlanStepCard key={s.id} step={s} loadPreviewSteps={loadPreviewSteps} />
                 ))}
               </div>
             ) : (
@@ -754,14 +930,16 @@ export default function ApiScenarioAgent() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder={
-                canStart
-                  ? '描述业务链路，例如：先登录拿 token，再创建订单，失败则结束'
-                  : canChat
-                    ? '继续修改计划，例如：把查询放到创建前面'
-                    : '当前会话已结束，请点「新会话」'
+                restoring
+                  ? '正在恢复上次会话…'
+                  : canStart
+                    ? '描述业务链路，例如：先登录拿 token，再创建订单，失败则结束'
+                    : canChat
+                      ? '继续修改计划，例如：把查询放到创建前面'
+                      : '当前会话已结束，请点「新会话」'
               }
               autoSize={{ minRows: 2, maxRows: 5 }}
-              disabled={busy || finished || (!canStart && !canChat)}
+              disabled={restoring || busy || finished || (!canStart && !canChat)}
               variant="borderless"
               onPressEnter={(e) => {
                 if (!e.shiftKey) {
@@ -778,9 +956,14 @@ export default function ApiScenarioAgent() {
                   open={apiPopoverOpen}
                   onOpenChange={setApiPopoverOpen}
                   placement="topLeft"
+                  autoAdjustOverflow={false}
+                  getPopupContainer={() => document.body}
                   overlayClassName="api-scenario-agent-popover"
                 >
-                  <Tooltip title={defIds.length ? `已选 ${defIds.length} 个接口` : '选择候选接口'}>
+                  <Tooltip
+                    title={defIds.length ? `已选 ${defIds.length} 个接口` : '选择候选接口'}
+                    open={apiPopoverOpen ? false : undefined}
+                  >
                     <Badge count={defIds.length} size="small" offset={[-2, 2]} showZero={false}>
                       <Button
                         type="text"
@@ -791,7 +974,6 @@ export default function ApiScenarioAgent() {
                             : 'api-scenario-agent-tool-btn'
                         }
                         icon={<ApiOutlined />}
-                        disabled={!canStart}
                       />
                     </Badge>
                   </Tooltip>

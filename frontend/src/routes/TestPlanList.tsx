@@ -142,7 +142,7 @@ export default function TestPlanList() {
       width: 100,
       render: (s: string) => <Tag>{labelForPlanStatus(s)}</Tag>,
     },
-    { title: '更新时间', dataIndex: 'updated_at', ellipsis: true, render: (v: string) => formatBeijing(v) },
+    { title: '创建时间', dataIndex: 'created_at', ellipsis: true, render: (v: string) => formatBeijing(v) },
     {
       title: '操作',
       width: 100,

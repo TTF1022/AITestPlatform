@@ -114,7 +114,7 @@ def list_scenarios(
     if search and search.strip():
         filtered = filtered.filter(PerfScenario.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(PerfScenario.updated_at.desc(), PerfScenario.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(PerfScenario.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[PerfScenarioOut](items=[_scenario_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

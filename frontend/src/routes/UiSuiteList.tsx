@@ -19,6 +19,7 @@ import { useMemo, useState, type Key } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 const CASE_STATUS_OPTIONS = [
@@ -55,6 +56,7 @@ type UiSuite = {
   stop_on_fail: boolean
   env_id: number | null
   browsers: string[]
+  created_at: string
 }
 type UiCase = {
   id: number
@@ -350,6 +352,12 @@ export default function UiSuiteList() {
     { title: '名称', dataIndex: 'name' },
     { title: '用例数', width: 90, render: (_, r) => r.case_ids?.length ?? 0 },
     { title: '浏览器', render: (_, r) => (r.browsers?.length ? r.browsers.join(', ') : 'chromium') },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
+    },
     {
       title: '操作',
       width: 220,

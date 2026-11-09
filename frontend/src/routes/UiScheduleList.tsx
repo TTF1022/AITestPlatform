@@ -17,6 +17,7 @@ type UiSchedule = {
   enabled: boolean
   last_run_at: string | null
   next_run_at: string | null
+  created_at: string
 }
 type UiSuite = { id: number; name: string }
 type UiEnv = { id: number; name: string }
@@ -127,6 +128,12 @@ export default function UiScheduleList() {
       render: (v: boolean) => (v ? '是' : '否'),
     },
     { title: '下次', dataIndex: 'next_run_at', ellipsis: true, render: (v: string | null) => formatBeijing(v) },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
+    },
     {
       title: '操作',
       width: 140,

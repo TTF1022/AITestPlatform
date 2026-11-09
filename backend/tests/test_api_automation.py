@@ -1155,6 +1155,7 @@ def test_report_export_shapes():
             "response_status": 200,
             "error_message": "",
             "assertion_results_json": [{"ok": True, "detail": "status 200"}],
+            "extract_results_json": {"token": "abc"},
             "response_body_text": "{}",
         },
         {
@@ -1166,6 +1167,7 @@ def test_report_export_shapes():
             "response_status": 500,
             "error_message": "assertion failed",
             "assertion_results_json": [{"ok": False, "detail": "status 500 == 200"}],
+            "extract_results_json": {},
             "response_body_text": "err",
         },
     ]
@@ -1173,6 +1175,7 @@ def test_report_export_shapes():
     assert "testcase" in junit and "failure" in junit
     html = build_html_report(run_id=9, project_id=1, status="failed", summary={"passed": 1, "failed": 1}, steps=steps)
     assert "bad" in html and "failed" in html
+    assert "Extracts" in html and "token" in html and "abc" in html
 
 
 def test_schedule_next_run_utc():

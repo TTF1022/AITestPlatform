@@ -83,7 +83,7 @@ def list_schedules(
     if search and search.strip():
         q = q.filter(ApiSchedule.name.like(f"%{search.strip()}%"))
     total = q.count()
-    rows = q.order_by(ApiSchedule.updated_at.desc(), ApiSchedule.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = q.order_by(ApiSchedule.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiScheduleOut](items=[_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 
@@ -160,7 +160,7 @@ def list_schedule_runs(
         ApiRun.summary_json["schedule_id"].as_integer() == schedule_id,
     )
     total = q.count()
-    rows = q.order_by(ApiRun.updated_at.desc(), ApiRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = q.order_by(ApiRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[ApiRunOut](
         items=[ApiRunOut.model_validate(r) for r in rows],
         total=total,

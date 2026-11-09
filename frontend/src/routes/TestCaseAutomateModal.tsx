@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { apiJson, ApiError } from '../api/client'
 import { eventScreenshotKey, ExploreShotRail } from '../components/ExploreShotThumb'
+import ScriptCodeEditor from '../components/ScriptCodeEditor'
 import { VariablesTags } from '../components/TestDataVariables'
 
 type Step = { order: number; action: string; expected: string }
@@ -89,9 +90,6 @@ function errText(ex: unknown): string {
 function eventLine(ev: SessionEvent): string {
   const msg = (ev.message || '').trim()
   if (msg) return msg
-  if (ev.type === 'script_review') {
-    return ev.summary?.trim() || (ev.fixed_count ? `脚本自审：已修正 ${ev.fixed_count} 条` : '脚本自审完成')
-  }
   if (ev.type === 'trial_start') {
     return `开始试跑 ${ev.case_id || ''}${ev.headed ? '（有头）' : '（无头）'}`
   }
@@ -156,6 +154,7 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
   const [prompt, setPrompt] = useState('')
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('explore_codegen')
   const [headed, setHeaded] = useState(true)
+  const engine = 'midscene' as const
   const [trialHeaded, setTrialHeaded] = useState(true)
   const [trialBusy, setTrialBusy] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -286,7 +285,7 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
             env_id: selectedEnv.id,
             browser: selectedEnv.browser || selectedEnv.browsers?.[0] || 'chromium',
             headed,
-            engine: 'midscene',
+            engine,
             max_steps: 25,
             auth_mode: authMode === 'none' ? 'none' : null,
             execution_mode: executionMode,
@@ -783,7 +782,12 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
             ) : null}
           </p>
         ) : null}
-        <pre className="testcase-automate-script-pre">{scriptCode || '暂无脚本'}</pre>
+        <ScriptCodeEditor
+          className="testcase-automate-script-monaco"
+          value={scriptCode || '// 暂无脚本'}
+          readOnly
+          height={420}
+        />
       </Modal>
     </Modal>
   )

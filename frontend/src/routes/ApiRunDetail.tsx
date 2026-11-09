@@ -66,6 +66,18 @@ function errText(ex: unknown): string {
   return '请求失败'
 }
 
+function truncateExtractValue(v: string, max = 24): string {
+  const s = String(v ?? '')
+  if (s.length <= max) return s
+  return `${s.slice(0, max)}…`
+}
+
+function extractEntries(step: ApiRunStep): Array<[string, string]> {
+  const raw = step.extract_results_json
+  if (!raw || typeof raw !== 'object') return []
+  return Object.entries(raw).map(([k, v]) => [k, String(v ?? '')])
+}
+
 export default function ApiRunDetail() {
   const { message } = App.useApp()
   const nav = useNavigate()
@@ -74,6 +86,7 @@ export default function ApiRunDetail() {
   const rid = Number(runId)
   const [stuckHint, setStuckHint] = useState(false)
   const [selectedStepId, setSelectedStepId] = useState<number | null>(null)
+  const [detailOpen, setDetailOpen] = useState(false)
   const seenPendingAt = useRef<number | null>(null)
 
   const [triageOpen, setTriageOpen] = useState(false)
@@ -101,6 +114,21 @@ export default function ApiRunDetail() {
       return st === 'pending' || st === 'running' ? 2000 : false
     },
   })
+
+  const triggerType = run.data?.trigger_type
+  const isMulti = triggerType === 'batch' || triggerType === 'suite'
+  const targetId = run.data?.target_id
+  const batchCaseIds = run.data?.summary_json?.case_ids
+  const triggerLabel =
+    triggerType === 'suite' ? '场景' : triggerType === 'case' ? '单接口' : triggerType === 'batch' ? '单接口批量' : triggerType || '—'
+  const targetLabel = triggerType === 'suite' ? '场景 ID' : triggerType === 'case' ? '用例 ID' : '目标 ID'
+  const runBusy = run.data?.status === 'pending' || run.data?.status === 'running'
+  const canRerun =
+    run.data != null &&
+    !runBusy &&
+    ((triggerType === 'suite' && targetId != null) ||
+      (triggerType === 'case' && targetId != null) ||
+      (triggerType === 'batch' && Array.isArray(batchCaseIds) && batchCaseIds.length > 0))
 
   const rerun = useMutation({
     mutationFn: async () => {
@@ -155,19 +183,18 @@ export default function ApiRunDetail() {
   }, [run.data?.status])
 
   useEffect(() => {
+    if (isMulti) return
     const list = steps.data
     if (!list?.length) return
     if (selectedStepId != null && list.some((s) => s.id === selectedStepId)) return
     const failed = list.find((s) => s.status === 'failed' || s.status === 'error')
     setSelectedStepId((failed || list[0]).id)
-  }, [steps.data, selectedStepId])
+  }, [steps.data, selectedStepId, isMulti])
 
   const selected = useMemo(
-    () => steps.data?.find((s) => s.id === selectedStepId) ?? steps.data?.[0],
-    [steps.data, selectedStepId],
+    () => steps.data?.find((s) => s.id === selectedStepId) ?? (!isMulti ? steps.data?.[0] : undefined),
+    [steps.data, selectedStepId, isMulti],
   )
-
-  const failedAsserts = (selected?.assertion_results_json ?? []).filter((a) => a.ok === false)
 
   function ingestTriageEvents(events: Array<Record<string, unknown>>) {
     const lines: string[] = []
@@ -228,46 +255,157 @@ export default function ApiRunDetail() {
     }
   }
 
-  const columns: ColumnsType<ApiRunStep> = [
-    { title: '#', dataIndex: 'order', width: 50 },
-    { title: '用例', dataIndex: 'case_name' },
-    {
-      title: '结果',
-      dataIndex: 'status',
-      width: 100,
-      render: (s: string) => <Tag color={statusColor(s)}>{s}</Tag>,
-    },
-    { title: 'HTTP', dataIndex: 'response_status', width: 80 },
-    { title: '耗时(ms)', dataIndex: 'duration_ms', width: 100 },
-    {
-      title: '断言',
-      render: (_, row) => {
-        const arr = row.assertion_results_json ?? []
-        if (!arr.length) return '—'
-        return arr.map((a, i) => (
-          <div key={i} style={{ color: a.ok ? '#389e0d' : '#cf1322', fontWeight: a.ok ? 400 : 600 }}>
-            {a.ok ? '✓' : '✗'} {a.detail || a.type}
-          </div>
-        ))
+  const columns: ColumnsType<ApiRunStep> = useMemo(() => {
+    const cols: ColumnsType<ApiRunStep> = [
+      { title: '#', dataIndex: 'order', width: 50 },
+      { title: '用例', dataIndex: 'case_name' },
+      {
+        title: '结果',
+        dataIndex: 'status',
+        width: 100,
+        render: (s: string) => <Tag color={statusColor(s)}>{s}</Tag>,
       },
-    },
-  ]
+      { title: 'HTTP', dataIndex: 'response_status', width: 80 },
+      { title: '耗时(ms)', dataIndex: 'duration_ms', width: 100 },
+      {
+        title: '断言',
+        render: (_, row) => {
+          const arr = row.assertion_results_json ?? []
+          if (!arr.length) return '—'
+          return arr.map((a, i) => (
+            <div key={i} style={{ color: a.ok ? '#389e0d' : '#cf1322', fontWeight: a.ok ? 400 : 600 }}>
+              {a.ok ? '✓' : '✗'} {a.detail || a.type}
+            </div>
+          ))
+        },
+      },
+      {
+        title: '提取',
+        width: 180,
+        render: (_, row) => {
+          const entries = extractEntries(row)
+          if (!entries.length) return '—'
+          return (
+            <Space size={[4, 4]} wrap>
+              {entries.slice(0, 4).map(([k, v]) => (
+                <Tag key={k} style={{ marginInlineEnd: 0 }}>
+                  {k}={truncateExtractValue(v)}
+                </Tag>
+              ))}
+              {entries.length > 4 ? <Tag>+{entries.length - 4}</Tag> : null}
+            </Space>
+          )
+        },
+      },
+    ]
+    if (isMulti) {
+      cols.push({
+        title: '操作',
+        width: 80,
+        render: (_, row) => (
+          <Button
+            type="link"
+            size="small"
+            onClick={(e) => {
+              e.stopPropagation()
+              setSelectedStepId(row.id)
+              setDetailOpen(true)
+            }}
+          >
+            预览
+          </Button>
+        ),
+      })
+    }
+    return cols
+  }, [isMulti])
 
   const canConfirmTriage = triage?.status === 'awaiting_confirm' && !triageBusy
 
-  const triggerType = run.data?.trigger_type
-  const targetId = run.data?.target_id
-  const batchCaseIds = run.data?.summary_json?.case_ids
-  const triggerLabel =
-    triggerType === 'suite' ? '场景' : triggerType === 'case' ? '单接口' : triggerType === 'batch' ? '单接口批量' : triggerType || '—'
-  const targetLabel = triggerType === 'suite' ? '场景 ID' : triggerType === 'case' ? '用例 ID' : '目标 ID'
-  const runBusy = run.data?.status === 'pending' || run.data?.status === 'running'
-  const canRerun =
-    run.data != null &&
-    !runBusy &&
-    ((triggerType === 'suite' && targetId != null) ||
-      (triggerType === 'case' && targetId != null) ||
-      (triggerType === 'batch' && Array.isArray(batchCaseIds) && batchCaseIds.length > 0))
+  function renderStepDetail(step: ApiRunStep) {
+    const failedAsserts = (step.assertion_results_json ?? []).filter((a) => a.ok === false)
+    const extracts = extractEntries(step)
+    const showActions = step.case_id != null || step.status === 'failed' || step.status === 'error'
+    const activeKeys = ['assert', 'res']
+    if (extracts.length) activeKeys.splice(1, 0, 'extract')
+    return (
+      <div>
+        {showActions && (
+          <Space style={{ marginBottom: 12 }} wrap>
+            {step.case_id != null && (
+              <Link to={`/projects/${pid}/api-cases?caseId=${step.case_id}`}>去调试</Link>
+            )}
+            {(step.status === 'failed' || step.status === 'error') && (
+              <Button type="link" style={{ padding: 0 }} loading={triageBusy} onClick={() => void startTriage(step.id)}>
+                AI 归因
+              </Button>
+            )}
+          </Space>
+        )}
+        {step.error_message && (
+          <Alert type="error" showIcon message={step.error_message} style={{ marginBottom: 12 }} />
+        )}
+        {failedAsserts.length > 0 && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="失败断言"
+            description={failedAsserts.map((a) => a.detail || a.type).join('；')}
+          />
+        )}
+        <Collapse
+          defaultActiveKey={activeKeys}
+          items={[
+            {
+              key: 'assert',
+              label: '断言结果',
+              children: (step.assertion_results_json ?? []).length ? (
+                (step.assertion_results_json ?? []).map((a, i) => (
+                  <div key={i} style={{ color: a.ok ? '#389e0d' : '#cf1322', fontWeight: a.ok ? 400 : 600 }}>
+                    {a.ok ? '✓' : '✗'} {a.detail || a.type}
+                  </div>
+                ))
+              ) : (
+                <span>—</span>
+              ),
+            },
+            {
+              key: 'extract',
+              label: `提取变量${extracts.length ? ` (${extracts.length})` : ''}`,
+              children: extracts.length ? (
+                <div style={{ display: 'grid', gap: 6 }}>
+                  {extracts.map(([k, v]) => (
+                    <div key={k} style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 }}>
+                      <Typography.Text strong>{k}</Typography.Text>
+                      <Typography.Text type="secondary"> = </Typography.Text>
+                      <Typography.Text copyable={{ text: v }}>{v}</Typography.Text>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <span>—</span>
+              ),
+            },
+            {
+              key: 'req',
+              label: '请求快照',
+              children: <PrettyJson value={step.request_snapshot_json} />,
+            },
+            {
+              key: 'res',
+              label: '响应 Body',
+              children: (
+                <div style={{ maxHeight: 360, overflow: 'auto' }}>
+                  <PrettyJson value={step.response_body_text} />
+                </div>
+              ),
+            },
+          ]}
+        />
+      </div>
+    )
+  }
 
   return (
     <div>
@@ -391,11 +529,11 @@ export default function ApiRunDetail() {
         pagination={false}
         style={{ marginBottom: 16 }}
         onRow={(row) => ({
-          onClick: () => setSelectedStepId(row.id),
+          onClick: isMulti ? undefined : () => setSelectedStepId(row.id),
           style: {
-            cursor: 'pointer',
+            cursor: isMulti ? undefined : 'pointer',
             background:
-              row.id === selected?.id
+              row.id === selected?.id && (!isMulti || detailOpen)
                 ? 'rgba(22, 119, 255, 0.08)'
                 : row.status === 'failed' || row.status === 'error'
                   ? 'rgba(255, 77, 79, 0.06)'
@@ -404,81 +542,22 @@ export default function ApiRunDetail() {
         })}
       />
 
-      {selected && (
+      {!isMulti && selected && (
         <div>
-          <Typography.Title level={5}>
-            步骤详情 · {selected.case_name}
-            {selected.case_id != null && (
-              <Link to={`/projects/${pid}/api-cases?caseId=${selected.case_id}`} style={{ marginLeft: 12, fontSize: 14 }}>
-                去调试
-              </Link>
-            )}
-            {(selected.status === 'failed' || selected.status === 'error') && (
-              <Button
-                type="link"
-                style={{ marginLeft: 8 }}
-                loading={triageBusy}
-                onClick={() => void startTriage(selected.id)}
-              >
-                AI 归因
-              </Button>
-            )}
-          </Typography.Title>
-          {selected.error_message && (
-            <Alert type="error" showIcon message={selected.error_message} style={{ marginBottom: 12 }} />
-          )}
-          {failedAsserts.length > 0 && (
-            <Alert
-              type="error"
-              showIcon
-              style={{ marginBottom: 12 }}
-              message="失败断言"
-              description={failedAsserts.map((a) => a.detail || a.type).join('；')}
-            />
-          )}
-          {selected.extract_results_json && Object.keys(selected.extract_results_json).length > 0 && (
-            <Alert
-              type="info"
-              style={{ marginBottom: 12 }}
-              message={`提取变量：${Object.entries(selected.extract_results_json)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(', ')}`}
-            />
-          )}
-          <Collapse
-            defaultActiveKey={['assert', 'res']}
-            items={[
-              {
-                key: 'assert',
-                label: '断言结果',
-                children: (selected.assertion_results_json ?? []).length ? (
-                  (selected.assertion_results_json ?? []).map((a, i) => (
-                    <div key={i} style={{ color: a.ok ? '#389e0d' : '#cf1322', fontWeight: a.ok ? 400 : 600 }}>
-                      {a.ok ? '✓' : '✗'} {a.detail || a.type}
-                    </div>
-                  ))
-                ) : (
-                  <span>—</span>
-                ),
-              },
-              {
-                key: 'req',
-                label: '请求快照',
-                children: <PrettyJson value={selected.request_snapshot_json} />,
-              },
-              {
-                key: 'res',
-                label: '响应 Body',
-                children: (
-                  <div style={{ maxHeight: 360, overflow: 'auto' }}>
-                    <PrettyJson value={selected.response_body_text} />
-                  </div>
-                ),
-              },
-            ]}
-          />
+          <Typography.Title level={5}>步骤详情 · {selected.case_name}</Typography.Title>
+          {renderStepDetail(selected)}
         </div>
       )}
+
+      <Drawer
+        title={selected ? `步骤详情 · ${selected.case_name}` : '步骤详情'}
+        open={isMulti && detailOpen}
+        onClose={() => setDetailOpen(false)}
+        width={680}
+        destroyOnHidden
+      >
+        {selected && renderStepDetail(selected)}
+      </Drawer>
 
       <Drawer
         title="AI 失败归因（计划先行）"

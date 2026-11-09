@@ -750,9 +750,9 @@ export default function Knowledge() {
         render: (_: unknown, doc: Doc) => `${(doc.size_bytes / 1024).toFixed(1)} KB`,
       },
       {
-        title: '更新时间',
-        dataIndex: 'updated_at',
-        key: 'updated_at',
+        title: '创建时间',
+        dataIndex: 'created_at',
+        key: 'created_at',
         width: 180,
         render: (value: string) => formatTime(value),
       },

@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type UiElement = {
@@ -13,6 +14,7 @@ type UiElement = {
   name: string
   selector: string
   description: string
+  created_at: string
 }
 type PageRes<T> = { items: T[]; total: number }
 
@@ -100,6 +102,12 @@ export default function UiElementList() {
       ),
     },
     { title: '选择器', dataIndex: 'selector', ellipsis: true },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
+    },
     {
       title: '操作',
       width: 140,

@@ -43,6 +43,7 @@ def _project(token: str, name: str = "UISA") -> int:
 
 def test_build_plan_from_prompt_has_empty_matrix(monkeypatch):
     from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.services.ui_automation.ui_scenario_agent import credentials_from_plan
 
     captured: dict = {}
 
@@ -50,7 +51,8 @@ def test_build_plan_from_prompt_has_empty_matrix(monkeypatch):
         captured["messages"] = messages
         return (
             '{"goal":"登录后项目管理","start_path":"/login",'
-            '"checklist":["登录","项目列表","新建"],"case_name":"项目管理"}'
+            '"checklist":["登录","项目列表","新建"],"case_name":"项目管理",'
+            '"username":"admin","password":"admin123"}'
         )
 
     monkeypatch.setattr(
@@ -58,7 +60,7 @@ def test_build_plan_from_prompt_has_empty_matrix(monkeypatch):
         fake_chat,
     )
     plan = build_plan_from_prompt(
-        prompt="登录后做项目",
+        prompt="登录系统 admin admin123 后做项目",
         base_url="https://ex.com",
         llm_cfg=LlmRuntime(api_base="https://example.com/v1", api_key="k", model="m", allowed_models_csv=""),
     )
@@ -67,6 +69,32 @@ def test_build_plan_from_prompt_has_empty_matrix(monkeypatch):
     assert plan["goal"]
     assert len(plan["checklist"]) >= 1
     assert "不要输出 matrix" in captured["messages"][0]["content"]
+    assert "username" in captured["messages"][0]["content"]
+    creds = credentials_from_plan(plan)
+    assert creds.get("username") == "admin"
+    assert creds.get("password") == "admin123"
+    assert "_extracted_username" not in plan
+
+
+def test_build_plan_from_prompt_falls_back_on_bad_json(monkeypatch):
+    from app.services.ai.effective_ai_settings import LlmRuntime
+
+    def fake_chat(messages, **kwargs):
+        return '{"goal": "坏掉的 "JSON", "start_path": "/"}'
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.llm.chat_complete",
+        fake_chat,
+    )
+    plan = build_plan_from_prompt(
+        prompt="1、登录\n2、创建项目",
+        base_url="https://ex.com",
+        llm_cfg=LlmRuntime(api_base="https://example.com/v1", api_key="k", model="m", allowed_models_csv=""),
+    )
+    assert plan["goal"]
+    assert plan["start_path"].startswith("/")
+    assert plan["matrix"] == []
+    assert len(plan["checklist"]) >= 1
 
 
 def test_revise_script_asks_for_python_not_json(monkeypatch):
@@ -93,6 +121,94 @@ def test_revise_script_asks_for_python_not_json(monkeypatch):
     assert code.startswith("def run(page):")
     assert captured["json_mode"] is False
     assert "只输出 Python" in captured["messages"][0]["content"]
+
+
+def test_revise_node_script_includes_midscene_policy(monkeypatch):
+    captured: dict = {}
+
+    def fake_chat(messages, **kwargs):
+        captured["messages"] = messages
+        return (
+            "async function run(page, agent) {\n"
+            "  await page.goto('/home');\n"
+            "}\n"
+        )
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.llm.chat_complete",
+        fake_chat,
+    )
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.services.ui_automation.ui_scenario_agent import revise_script_with_llm
+    from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_SCRIPT_POLICY
+
+    revise_script_with_llm(
+        script="async function run(page, agent) {\n  await page.goto('/');\n}\n",
+        instruction="打开 /home",
+        plan={"goal": "导航"},
+        llm_cfg=LlmRuntime(api_base="https://example.com/v1", api_key="k", model="m", allowed_models_csv=""),
+    )
+    system = captured["messages"][0]["content"]
+    assert MIDSCENE_SCRIPT_POLICY in system
+    assert "禁止新增 agent.aiTap" in system
+
+
+def test_apply_user_message_writes_back_case_scripts(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.services.ui_automation.ui_scenario_agent import apply_user_message
+
+    old = "async function run(page, agent) {\n  await page.goto('/');\n}\n"
+    new = "async function run(page, agent) {\n  await page.goto('/home');\n}\n"
+    session = SimpleNamespace(
+        status="awaiting_confirm",
+        playwright_code=old,
+        plan_json={
+            "goal": "CRUD",
+            "case_scripts": [
+                {"id": "TC-001", "name": "CRUD", "ready": True, "code": old},
+            ],
+        },
+        messages_json=[],
+        events_json=[],
+        credentials_json=None,
+        thread_id="tid-revise",
+        project_id=1,
+        env_id=None,
+        prompt="",
+        dry_run_status=None,
+        dry_run_error="",
+        error_message="",
+    )
+    db = MagicMock()
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.revise_script_with_llm",
+        lambda **kwargs: new,
+    )
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.emit_log",
+        lambda *a, **k: None,
+    )
+
+    apply_user_message(
+        db,
+        session,  # type: ignore[arg-type]
+        "起始改成 /home",
+        case_id="TC-001",
+        llm_cfg=LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="k",
+            model="m",
+            allowed_models_csv="",
+        ),
+    )
+    assert session.playwright_code == new
+    assert session.plan_json["case_scripts"][0]["code"] == new
+    assert session.status == "awaiting_confirm"
+    asst = [m for m in session.messages_json if m.get("role") == "assistant"]
+    assert asst and "TC-001" in asst[-1]["content"]
 
 
 def test_extract_credentials_from_text():
@@ -132,6 +248,21 @@ def test_extract_credentials_combo_账号密码():
     assert _script_env({}).get("username") == ""
     assert _script_env({}).get("password") == ""
     assert "username" in _script_env({"foo": "bar"})
+
+
+def test_extract_credentials_登录系统_user_pass():
+    """「登录系统 admin admin123」must bind credentials (not only 账号密码 …)."""
+    c = extract_credentials_from_text(
+        "登录系统 admin admin123\n创建项目、创建需求、完成需求的 CRUD"
+    )
+    assert c.get("username") == "admin"
+    assert c.get("password") == "admin123"
+    c2 = extract_credentials_from_text("登录 admin admin123 然后打开项目")
+    assert c2.get("username") == "admin"
+    assert c2.get("password") == "admin123"
+    # Outcome-only phrases still rejected
+    assert extract_credentials_from_text("登录成功") == {}
+    assert extract_credentials_from_text("登录系统 成功 失败") == {}
 
 
 def test_extract_credentials_rejects_title_outcome_登录成功():
@@ -996,9 +1127,10 @@ def test_session_explore_screenshot_get(tmp_path, monkeypatch):
         agent_api.set_explore_runner(None)
 
 
-def test_ui_scenario_agent_trial_run(monkeypatch):
+def test_ui_scenario_agent_trial_run(monkeypatch, tmp_path):
     key = Fernet.generate_key().decode()
     monkeypatch.setattr(settings, "settings_encryption_key", key)
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
 
     from app.services.ai.effective_ai_settings import LlmRuntime
     from app.api.ui_automation import ui_scenario_agent as agent_api
@@ -1052,6 +1184,8 @@ def test_ui_scenario_agent_trial_run(monkeypatch):
                     "name": "登录成功",
                     "ready": True,
                     "code": script,
+                    "is_login": True,
+                    "needs_auth": False,
                 }
             ],
             "_headed": True,
@@ -1070,12 +1204,20 @@ def test_ui_scenario_agent_trial_run(monkeypatch):
 
         execute_session_trial_run(db, session_id)
 
+    def fake_execute_ui_script(**kwargs):
+        from pathlib import Path
+
+        save = kwargs.get("save_storage_state_path")
+        if save:
+            Path(save).write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+        return [{"action": "goto", "status": "passed", "error_message": ""}]
+
     agent_api.set_explore_runner(fake_explore)
     agent_api.set_trial_runner(fake_trial)
     try:
         with patch(
             "app.services.ui_automation.ui_runner.execute_ui_script",
-            return_value=[{"action": "goto", "status": "passed", "error_message": ""}],
+            side_effect=fake_execute_ui_script,
         ):
             cr = client.post(
                 f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
@@ -1104,6 +1246,156 @@ def test_ui_scenario_agent_trial_run(monkeypatch):
                 and ev.get("status") == "passed"
                 for ev in events
             )
+            plan = body.get("plan") or {}
+            auth = plan.get("_trial_auth") or {}
+            assert auth.get("path")
+            assert auth.get("from_case") == "TC-01"
+            from pathlib import Path
+
+            assert Path(auth["path"]).is_file()
+    finally:
+        agent_api.set_explore_runner(None)
+        agent_api.set_trial_runner(None)
+
+
+def test_ui_scenario_agent_trial_needs_auth_bootstraps_login(monkeypatch, tmp_path):
+    """needs_auth case with no saved state auto-runs login then business script."""
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_trial_auth", "p")
+    tok = _login("uisa_trial_auth", "p")
+    pid = _project(tok, "UISATrialAuth")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201, er.text
+    env_id = er.json()["id"]
+
+    login_script = (
+        "async function run(page, agent) {\n"
+        "  await page.goto('/login');\n"
+        "  await expect(page).toHaveURL(/\\/home/);\n"
+        "}\n"
+    )
+    biz_script = (
+        "async function run(page, agent) {\n"
+        "  // auth: reuse storageState from login case (dry-run loads saved auth)\n"
+        "  await page.goto('/projects');\n"
+        "  await expect(page.getByText('列表')).toBeVisible();\n"
+        "}\n"
+    )
+
+    calls: list[dict] = []
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+        from app.services.api_automation.api_scenario_events import get_event_bus
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "awaiting_confirm"
+        row.plan_json = {
+            "goal": "登录后项目管理",
+            "start_path": "/login",
+            "checklist": ["登录", "项目"],
+            "case_name": "端到端",
+            "case_scripts": [
+                {
+                    "id": "TC-01",
+                    "name": "登录成功",
+                    "ready": True,
+                    "code": login_script,
+                    "is_login": True,
+                    "needs_auth": False,
+                },
+                {
+                    "id": "TC-02",
+                    "name": "新建项目",
+                    "ready": True,
+                    "code": biz_script,
+                    "is_login": False,
+                    "needs_auth": True,
+                },
+            ],
+            "_headed": True,
+        }
+        row.playwright_code = biz_script
+        row.dry_run_status = None
+        row.dry_run_error = ""
+        get_event_bus().append(row.thread_id, {"type": "interrupted", "message": "等待确认"})
+        db.commit()
+
+    def fake_trial(db, session_id: int) -> None:
+        from app.services.ui_automation.ui_scenario_agent import execute_session_trial_run
+
+        execute_session_trial_run(db, session_id)
+
+    def fake_execute_ui_script(**kwargs):
+        from pathlib import Path
+
+        calls.append(
+            {
+                "script": kwargs.get("script") or "",
+                "storage_state_path": kwargs.get("storage_state_path"),
+                "save_storage_state_path": kwargs.get("save_storage_state_path"),
+            }
+        )
+        save = kwargs.get("save_storage_state_path")
+        if save:
+            Path(save).write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+        return [{"action": "goto", "status": "passed", "error_message": ""}]
+
+    agent_api.set_explore_runner(fake_explore)
+    agent_api.set_trial_runner(fake_trial)
+    try:
+        with patch(
+            "app.services.ui_automation.ui_runner.execute_ui_script",
+            side_effect=fake_execute_ui_script,
+        ):
+            cr = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+                headers=h,
+                json={"prompt": "账号 admin 密码 x，登录后项目管理", "env_id": env_id, "headed": True},
+            )
+            assert cr.status_code == 201, cr.text
+            sess = cr.json()
+
+            tr = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sess['id']}/trial-run",
+                headers=h,
+                json={"case_id": "TC-02", "headed": False},
+            )
+            assert tr.status_code == 200, tr.text
+            body = tr.json()
+            assert body["dry_run_status"] == "passed", body.get("dry_run_error")
+            assert len(calls) == 2
+            assert "goto('/login')" in (calls[0]["script"] or "")
+            assert calls[0]["save_storage_state_path"]
+            assert calls[0]["storage_state_path"] is None
+            assert "goto('/projects')" in (calls[1]["script"] or "")
+            assert calls[1]["storage_state_path"] == calls[0]["save_storage_state_path"]
+            plan = body.get("plan") or {}
+            assert (plan.get("_trial_auth") or {}).get("from_case") == "TC-01"
     finally:
         agent_api.set_explore_runner(None)
         agent_api.set_trial_runner(None)

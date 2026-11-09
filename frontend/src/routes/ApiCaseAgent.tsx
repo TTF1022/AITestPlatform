@@ -1,6 +1,5 @@
 import { ApiOutlined, SendOutlined } from '@ant-design/icons'
 import {
-  Alert,
   App,
   Badge,
   Button,
@@ -19,12 +18,22 @@ import {
   AgentChatCollapseButton,
   useAgentChatCollapsed,
 } from '../components/AgentChatCollapse'
+import AgentPlanWarnings from '../components/AgentPlanWarnings'
 import AgentSessionHistory, {
   type AgentSessionSummary,
 } from '../components/AgentSessionHistory'
+import ApiAgentRequestDetailDrawer, {
+  formatAssertion,
+} from '../components/ApiAgentRequestDetailDrawer'
 import ApiDefinitionTreeCheck from '../components/ApiDefinitionTreeCheck'
 import { useStickToBottom } from '../hooks/useStickToBottom'
+import {
+  readAgentLastSessionId,
+  writeAgentLastSessionId,
+} from '../utils/agentLastSession'
 import PageBanner from './PageBanner'
+
+const LAST_SESSION_PREFIX = 'api-case-agent'
 
 type ApiDef = {
   id: number
@@ -107,21 +116,6 @@ function formatEventLine(ev: Record<string, unknown>): string | null {
   return null
 }
 
-function formatAssertion(a: Record<string, unknown>): string {
-  const t = String(a.type || '')
-  const expr = String(a.expr || '')
-  const op = String(a.op || '')
-  const expected = a.expected
-  if (t === 'status') return `status=${String(expected ?? '')}`
-  if (t === 'jsonpath') {
-    if (op === 'exists') return `${expr} exists`
-    if (op === 'contains') return `${expr} contains ${String(expected ?? '')}`
-    if (op === 'regex') return `${expr} =~ ${String(expected ?? '')}`
-    return `${expr}=${String(expected ?? '')}`
-  }
-  return t || 'assert'
-}
-
 function methodClass(method: string): string {
   const m = method.toLowerCase().replace(/[^a-z]/g, '')
   return `api-scenario-agent-method api-scenario-agent-method--${m || 'other'}`
@@ -140,7 +134,16 @@ function renderPath(path: string) {
   ))
 }
 
-function CaseCard({ draft }: { draft: CaseDraft }) {
+function CaseCard({
+  draft,
+  fallbackMethod,
+  fallbackPath,
+}: {
+  draft: CaseDraft
+  fallbackMethod?: string
+  fallbackPath?: string
+}) {
+  const [detailOpen, setDetailOpen] = useState(false)
   const assertions = draft.assertions || []
   const extractors = draft.extractors || []
   const envVars = draft.env_vars_needed || []
@@ -156,6 +159,9 @@ function CaseCard({ draft }: { draft: CaseDraft }) {
             ))}
           </span>
         )}
+        <Button type="link" size="small" onClick={() => setDetailOpen(true)} style={{ marginLeft: 'auto' }}>
+          查看详情
+        </Button>
       </header>
       <dl className="api-scenario-agent-step-meta">
         <div className="api-scenario-agent-step-row">
@@ -210,6 +216,13 @@ function CaseCard({ draft }: { draft: CaseDraft }) {
           </div>
         )}
       </dl>
+      <ApiAgentRequestDetailDrawer
+        detail={draft}
+        fallbackMethod={fallbackMethod}
+        fallbackPath={fallbackPath}
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+      />
     </article>
   )
 }
@@ -237,7 +250,12 @@ function GroupCard({ group }: { group: CaseGroup }) {
       )}
       <div className="api-scenario-agent-steps" style={{ marginTop: 8 }}>
         {cases.map((c, i) => (
-          <CaseCard key={`${c.name}-${i}`} draft={c} />
+          <CaseCard
+            key={`${c.name}-${i}`}
+            draft={c}
+            fallbackMethod={method}
+            fallbackPath={path}
+          />
         ))}
       </div>
     </section>
@@ -268,11 +286,14 @@ export default function ApiCaseAgent() {
   const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [engineExpired, setEngineExpired] = useState(false)
+  /** False until last-session restore attempt finishes for current project. */
+  const [sessionReady, setSessionReady] = useState(false)
   const { collapsed: chatCollapsed, toggleCollapsed: toggleChatCollapsed } = useAgentChatCollapsed(
     Number.isFinite(pid) ? `api-case-agent-chat-collapsed:${pid}` : 'api-case-agent-chat-collapsed',
   )
 
   const logSeqRef = useRef(0)
+  const fetchGenRef = useRef(0)
 
   const definitions = useQuery({
     queryKey: ['api-definitions', pid, 'case-agent'],
@@ -283,8 +304,9 @@ export default function ApiCaseAgent() {
 
   const awaiting = session?.status === 'awaiting_confirm' && !engineExpired
   const finished = ['confirmed', 'cancelled', 'error', 'done'].includes(session?.status || '')
-  const canStart = !session || finished
+  const canStart = sessionReady && (!session || finished)
   const canChat = Boolean(awaiting)
+  const restoring = !sessionReady && !session
 
   const displayMessages = useMemo(() => {
     const out: ChatBubble[] = []
@@ -326,7 +348,71 @@ export default function ApiCaseAgent() {
   }
 
   useEffect(() => {
-    void refreshSessionList()
+    if (!Number.isFinite(pid)) return
+    const gen = ++fetchGenRef.current
+    setSessionReady(false)
+    setSession(null)
+    setSessionList([])
+    setLogBubbles([])
+    logSeqRef.current = 0
+    setNotices([])
+    setPendingUser(null)
+    setInput('')
+    setEngineExpired(false)
+    setHistoryLoading(true)
+    ;(async () => {
+      let list: AgentSessionSummary[] = []
+      try {
+        list = await apiJson<AgentSessionSummary[]>(
+          `/api/v1/projects/${pid}/api-case-agent/sessions`,
+        )
+      } catch {
+        /* ignore */
+      }
+      if (gen !== fetchGenRef.current) return
+      setSessionList(list)
+      setHistoryLoading(false)
+
+      const saved = readAgentLastSessionId(LAST_SESSION_PREFIX, pid)
+      const fallbackId = list[0]?.id ?? null
+      const candidates = [
+        ...(saved != null ? [saved] : []),
+        ...(fallbackId != null && fallbackId !== saved ? [fallbackId] : []),
+      ]
+      for (const targetId of candidates) {
+        if (gen !== fetchGenRef.current) return
+        try {
+          const s = await apiJson<CaseSession>(
+            `/api/v1/projects/${pid}/api-case-agent/sessions/${targetId}`,
+          )
+          if (gen !== fetchGenRef.current) return
+          setSession(s)
+          if (s.candidate_definition_ids?.length) setDefIds(s.candidate_definition_ids)
+          setLogBubbles([])
+          logSeqRef.current = 0
+          setNotices([])
+          setPendingUser(null)
+          setEngineExpired(false)
+          for (const ev of s.events || []) {
+            const line = formatEventLine(ev)
+            if (line) {
+              logSeqRef.current += 1
+              setLogBubbles((prev) => [
+                ...prev,
+                { id: `log-${logSeqRef.current}`, role: 'log', content: line },
+              ])
+            }
+          }
+          writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, s.id)
+          break
+        } catch {
+          if (saved === targetId) {
+            writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+          }
+        }
+      }
+      if (gen === fetchGenRef.current) setSessionReady(true)
+    })()
   }, [pid])
 
   function appendLog(line: string) {
@@ -518,10 +604,15 @@ export default function ApiCaseAgent() {
     setPendingUser(null)
     setNotices([])
     setEngineExpired(false)
+    setSessionReady(true)
+    if (Number.isFinite(pid)) {
+      writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+    }
   }
 
-  async function openHistorySession(id: number) {
-    if (busy || session?.id === id) return
+  async function loadSession(id: number, opts?: { quiet?: boolean; force?: boolean }) {
+    if (!opts?.force && (busy || session?.id === id)) return
+    if (opts?.force && session?.id === id) return
     pinToBottom()
     setBusy(true)
     setHistoryLoading(true)
@@ -537,17 +628,23 @@ export default function ApiCaseAgent() {
       setSession(s)
       if (s.candidate_definition_ids?.length) setDefIds(s.candidate_definition_ids)
       ingestEvents(s.events || [])
-      if (['confirmed', 'cancelled', 'error', 'done'].includes(s.status)) {
-        pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
-      } else if (s.status === 'awaiting_confirm') {
-        pushNotice('assistant', '已打开历史会话。可继续修改或确认；若操作失败请新开会话。')
+      if (!opts?.quiet) {
+        if (['confirmed', 'cancelled', 'error', 'done'].includes(s.status)) {
+          pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
+        } else if (s.status === 'awaiting_confirm') {
+          pushNotice('assistant', '已打开历史会话。可继续修改或确认；若操作失败请新开会话。')
+        }
       }
     } catch (e) {
-      message.error(errText(e))
+      if (!opts?.quiet) message.error(errText(e))
     } finally {
       setBusy(false)
       setHistoryLoading(false)
     }
+  }
+
+  async function openHistorySession(id: number) {
+    await loadSession(id)
   }
 
   async function deleteHistorySession(id: number) {
@@ -557,8 +654,18 @@ export default function ApiCaseAgent() {
       await apiJson(`/api/v1/projects/${pid}/api-case-agent/sessions/${id}`, {
         method: 'DELETE',
       })
-      if (session?.id === id) resetSession()
-      await refreshSessionList()
+      const list = await apiJson<AgentSessionSummary[]>(
+        `/api/v1/projects/${pid}/api-case-agent/sessions`,
+      )
+      setSessionList(list)
+      if (session?.id === id) {
+        if (list[0]) {
+          setBusy(false)
+          await loadSession(list[0].id, { quiet: true, force: true })
+          return
+        }
+        resetSession()
+      }
     } catch (e) {
       message.error(errText(e))
     } finally {
@@ -566,8 +673,14 @@ export default function ApiCaseAgent() {
     }
   }
 
+  useEffect(() => {
+    if (!Number.isFinite(pid) || session?.id == null) return
+    writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, session.id)
+  }, [pid, session?.id])
+
   const planGroups = session?.plan?.groups ?? []
-  const canSend = !busy && !finished && (canStart || (canChat && !!input.trim()))
+  const canSend =
+    sessionReady && !busy && !finished && (canStart || (canChat && !!input.trim()))
   const alertItems = [
     ...(session?.plan?.warnings || []),
     ...(session?.plan?.needs_user_input || []),
@@ -617,20 +730,7 @@ export default function ApiCaseAgent() {
             {session?.plan?.summary && (
               <p className="api-scenario-agent-summary">{session.plan.summary}</p>
             )}
-            {alertItems.length > 0 && (
-              <Alert
-                className="api-scenario-agent-warnings"
-                type="warning"
-                showIcon
-                message={
-                  <ul>
-                    {alertItems.map((w, i) => (
-                      <li key={i}>{w}</li>
-                    ))}
-                  </ul>
-                }
-              />
-            )}
+            <AgentPlanWarnings items={alertItems} />
             {planGroups.length > 0 ? (
               <div className="api-scenario-agent-steps">
                 {planGroups.map((g) => (
@@ -713,14 +813,16 @@ export default function ApiCaseAgent() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder={
-                canStart
-                  ? '可选说明，例如：登录接口多加鉴权失败；订单接口依赖 {{orderId}}'
-                  : canChat
-                    ? '继续修改草稿，例如：去掉所有空 Body；给登录正向加 token 提取'
-                    : '当前会话已结束，请点「新会话」'
+                restoring
+                  ? '正在恢复上次会话…'
+                  : canStart
+                    ? '可选说明，例如：登录接口多加鉴权失败；订单接口依赖 {{orderId}}'
+                    : canChat
+                      ? '继续修改草稿，例如：去掉所有空 Body；给登录正向加 token 提取'
+                      : '当前会话已结束，请点「新会话」'
               }
               autoSize={{ minRows: 2, maxRows: 5 }}
-              disabled={busy || finished || (!canStart && !canChat)}
+              disabled={restoring || busy || finished || (!canStart && !canChat)}
               variant="borderless"
               onPressEnter={(e) => {
                 if (!e.shiftKey) {
@@ -737,9 +839,14 @@ export default function ApiCaseAgent() {
                   open={apiPopoverOpen}
                   onOpenChange={setApiPopoverOpen}
                   placement="topLeft"
+                  autoAdjustOverflow={false}
+                  getPopupContainer={() => document.body}
                   overlayClassName="api-scenario-agent-popover"
                 >
-                  <Tooltip title={defIds.length ? `已选 ${defIds.length} 个接口` : '选择候选接口'}>
+                  <Tooltip
+                    title={defIds.length ? `已选 ${defIds.length} 个接口` : '选择候选接口'}
+                    open={apiPopoverOpen ? false : undefined}
+                  >
                     <Badge count={defIds.length} size="small" offset={[-2, 2]} showZero={false}>
                       <Button
                         type="text"
@@ -750,7 +857,6 @@ export default function ApiCaseAgent() {
                             : 'api-scenario-agent-tool-btn'
                         }
                         icon={<ApiOutlined />}
-                        disabled={!canStart}
                       />
                     </Badge>
                   </Tooltip>

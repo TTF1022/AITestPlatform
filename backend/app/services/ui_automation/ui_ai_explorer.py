@@ -14,7 +14,9 @@ from app.models.functional.testcase import TestCase
 from app.models.ui_automation.ui_automation import UiAiExploreJob, UiEnvironment
 from app.services.ai import llm
 from app.services.ai.effective_ai_settings import LlmRuntime, get_llm_runtime
+from app.services.ui_automation.ui_lexicon import CAPTCHA as _CAPTCHA_HINT
 from app.services.ui_automation.ui_run_executor import _build_ctx, _load_env
+from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_EXPLORE_POLICY
 from app.services.ui_automation.ui_url_guard import UnsafeUiUrlError, assert_same_host, join_base_and_path
 from app.user_messages import TEST_CASE_NOT_FOUND, UI_ENV_BASE_URL_REQUIRED, UI_ENV_NOT_FOUND
 
@@ -25,7 +27,6 @@ _SUPPORTED_ACTIONS = ("goto", "click", "fill", "select_option", "press", "assert
 _PW_MAX_ATTEMPTS = 3
 _PW_ATTEMPT_TIMEOUT_MS = 2500
 _MIDSCENE_FAIL_REASON = "playwright: 3 attempts failed"
-_CAPTCHA_HINT = re.compile(r"验证码|captcha|verify[\s_-]?code|vcode", re.I)
 
 
 def _first_json_object(text: str) -> str | None:
@@ -57,18 +58,38 @@ def _first_json_object(text: str) -> str | None:
     return None
 
 
+def _soften_json_text(text: str) -> str:
+    """Light cleanup for common LLM JSON glitches before json.loads."""
+    out = (text or "").strip()
+    out = out.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
+    # trailing commas before } or ]
+    out = re.sub(r",\s*([}\]])", r"\1", out)
+    return out
+
+
 def _extract_json(raw: str) -> Any:
     text = (raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        chunk = _first_json_object(text)
-        if not chunk:
-            raise
-        return json.loads(chunk)
+    candidates = [text, _soften_json_text(text)]
+    chunk = _first_json_object(text)
+    if chunk:
+        candidates.append(chunk)
+        candidates.append(_soften_json_text(chunk))
+    last_err: Exception | None = None
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError as ex:
+            last_err = ex
+    if last_err is not None:
+        raise last_err
+    raise json.JSONDecodeError("Expecting value", text or "", 0)
 
 
 _PLACEHOLDER_EXPECTED = {"", "—", "-", "无"}
@@ -131,25 +152,61 @@ def build_plan_from_testcase(
             ),
         },
     ]
-    raw = llm.chat_complete(messages, model=model, db=None, cfg=llm_cfg, scene="UI 探索规划")
-    data = _extract_json(raw)
-    if not isinstance(data, dict):
-        raise ValueError("计划不是 JSON 对象")
-    start = str(data.get("start_path") or "/").strip() or "/"
-    if not start.startswith("/"):
-        start = "/" + start
-    checklist = data.get("checklist") if isinstance(data.get("checklist"), list) else []
-    return {
-        "goal": str(data.get("goal") or title),
-        "start_path": start,
-        "checklist": [str(x) for x in checklist][:20],
-        "case_name": title,
-        "matrix": [],
-        "test_data": (test_data or "").strip(),
-        "expected": (overall_expected or "").strip(),
-        "preconditions": (precondition or "").strip(),
-        "_single_case": True,
-    }
+    def _pack(data: dict[str, Any]) -> dict[str, Any]:
+        start = str(data.get("start_path") or "/").strip() or "/"
+        if not start.startswith("/"):
+            start = "/" + start
+        checklist = data.get("checklist") if isinstance(data.get("checklist"), list) else []
+        return {
+            "goal": str(data.get("goal") or title),
+            "start_path": start,
+            "checklist": [str(x) for x in checklist][:20],
+            "case_name": title,
+            "matrix": [],
+            "test_data": (test_data or "").strip(),
+            "expected": (overall_expected or "").strip(),
+            "preconditions": (precondition or "").strip(),
+            "_single_case": True,
+        }
+
+    raw = llm.chat_complete(
+        messages, model=model, db=None, cfg=llm_cfg, json_mode=True, scene="UI 探索规划"
+    )
+    try:
+        data = _extract_json(raw)
+        if not isinstance(data, dict):
+            raise ValueError("计划不是 JSON 对象")
+        return _pack(data)
+    except (json.JSONDecodeError, ValueError, TypeError) as ex1:
+        log.warning("UI 探索规划 JSON 解析失败，重试: %s", ex1)
+        retry = list(messages)
+        retry.append({"role": "assistant", "content": (raw or "")[:4000]})
+        retry.append(
+            {
+                "role": "user",
+                "content": (
+                    f"上一份输出不是合法 JSON（{ex1}）。请只重新输出一个合法 JSON 对象，"
+                    "键仅 goal/start_path/checklist；不要 Markdown。"
+                ),
+            }
+        )
+        raw2 = llm.chat_complete(
+            retry, model=model, db=None, cfg=llm_cfg, json_mode=True, scene="UI 探索规划"
+        )
+        try:
+            data2 = _extract_json(raw2)
+            if not isinstance(data2, dict):
+                raise ValueError("计划不是 JSON 对象")
+            return _pack(data2)
+        except (json.JSONDecodeError, ValueError, TypeError) as ex2:
+            log.warning("UI 探索规划 JSON 重试仍失败，使用降级计划: %s", ex2)
+            return _pack(
+                {
+                    "goal": title,
+                    "start_path": "/login" if re.search(r"登录|login", title, re.I) else "/",
+                    "checklist": [s.get("action") or title for s in steps[:12]] or [title],
+                }
+            )
 
 
 def nonempty_ctx_keys(ctx: dict[str, str] | None) -> list[str]:
@@ -213,9 +270,7 @@ def decide_next_action(
                 "输入框纠偏时仍可 fill（执行层会先清空再写入）。"
                 "若 snapshot/plan 含 already_filled_refs 或 _filled_refs：这些 ref 已填成功，禁止再 fill。"
                 "assert_* 仅用于成功态；禁止对校验/错误提示反复 assert。"
-                "驱动：有稳定 ref 用 playwright；无 ref/canvas/需视觉理解时 driver=midscene + prompt。"
-                "验证码：可用 midscene 读图；填框用 playwright；读图后 click 提交类按钮，勿重复读图。"
-                "禁止在可用 Playwright locator 时滥用 midscene。"
+                f"{MIDSCENE_EXPLORE_POLICY}"
                 "若提供了 active_case：action=done 仅表示当前用例完成，remaining_cases 非空时系统会切下一用例。"
                 "若无 matrix / 无 active_case（先探索模式）：按 goal 与 checklist 尽量覆盖相关功能后再 action=done；"
                 "不要过早结束，checklist 未覆盖完时继续操作。"

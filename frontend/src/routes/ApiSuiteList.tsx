@@ -17,6 +17,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import ApiDefinitionStepPicker from '../components/ApiDefinitionStepPicker'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type SuiteStep = {
@@ -41,6 +42,7 @@ type ApiSuite = {
   steps?: SuiteStep[]
   stop_on_fail: boolean
   env_id: number | null
+  created_at: string
 }
 
 type ApiCase = { id: number; name: string; method: string; path: string }
@@ -236,6 +238,12 @@ export default function ApiSuiteList() {
       dataIndex: 'stop_on_fail',
       width: 90,
       render: (v: boolean) => (v ? '是' : '否'),
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
     },
     {
       title: '操作',

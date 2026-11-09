@@ -14,6 +14,7 @@ import { useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import ApiEnvEditModal, { type ApiEnvRecord } from '../components/ApiEnvEditModal'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type PageRes<T> = { items: T[]; total: number; page: number; page_size: number }
@@ -86,6 +87,12 @@ export default function ApiEnvList(_props: { embedded?: boolean } = {}) {
       title: '密钥键',
       dataIndex: 'secret_keys',
       render: (keys: string[]) => (keys?.length ? keys.join(', ') : '—'),
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string | undefined) => formatBeijing(v),
     },
     {
       title: '操作',

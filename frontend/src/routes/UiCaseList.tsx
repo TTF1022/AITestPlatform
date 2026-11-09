@@ -20,6 +20,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import ListViewToggle, { useListViewMode } from '../components/ListViewToggle'
+import ScriptCodeEditor from '../components/ScriptCodeEditor'
+import UiCaseEditAgentPanel from '../components/UiCaseEditAgentPanel'
 import {
   dictToRows,
   rowsToDict,
@@ -138,6 +140,11 @@ export default function UiCaseList() {
   const [liveName, setLiveName] = useState('')
   const [liveScript, setLiveScript] = useState('')
   const discardRec = useRef(false)
+  const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([])
+  const [editOpen, setEditOpen] = useState(false)
+  const [editCases, setEditCases] = useState<Array<{ id: number; name: string; script: string }>>(
+    [],
+  )
 
   useEffect(() => {
     setPage(1)
@@ -362,11 +369,36 @@ export default function UiCaseList() {
     setOpen(true)
   }
 
+  function openAiEdit(ids: number[]) {
+    if (ids.length === 0) {
+      message.warning('请先勾选要修改的用例')
+      return
+    }
+    if (ids.length > 10) {
+      message.warning('一次最多修订 10 条，请收窄选择')
+      return
+    }
+    const byId = new Map((list.data?.items ?? []).map((c) => [c.id, c]))
+    const cases = ids.map((id) => {
+      const row = byId.get(id)
+      return {
+        id,
+        name: row?.name || `#${id}`,
+        script: row?.script || '',
+      }
+    })
+    setEditCases(cases)
+    setEditOpen(true)
+  }
+
   function caseActions(row: UiCase) {
     return (
       <Space wrap size="small">
         <Button type="link" size="small" onClick={() => openEdit(row)}>
           编辑
+        </Button>
+        <Button type="link" size="small" onClick={() => openAiEdit([row.id])}>
+          AI 改脚本
         </Button>
         <Button
           type="link"
@@ -406,7 +438,7 @@ export default function UiCaseList() {
     },
     {
       title: '操作',
-      width: 220,
+      width: 280,
       render: (_, row) => caseActions(row),
     },
   ]
@@ -487,6 +519,12 @@ export default function UiCaseList() {
           <Button disabled={noEnvs} loading={startLive.isPending} onClick={openLiveRecord}>
             录制
           </Button>
+          <Button
+            disabled={selectedRowKeys.length === 0}
+            onClick={() => openAiEdit(selectedRowKeys)}
+          >
+            AI 改脚本{selectedRowKeys.length > 0 ? `（${selectedRowKeys.length}）` : ''}
+          </Button>
           <Input.Search
             allowClear
             placeholder="搜索用例名称"
@@ -533,6 +571,10 @@ export default function UiCaseList() {
               columns={columns}
               dataSource={items}
               locale={{ emptyText: '暂无用例' }}
+              rowSelection={{
+                selectedRowKeys,
+                onChange: (keys) => setSelectedRowKeys(keys.map(Number)),
+              }}
               pagination={{
                 current: page,
                 pageSize,
@@ -667,13 +709,11 @@ export default function UiCaseList() {
             <TestDataKvList name="variable_rows" addLabel="添加变量" keyPlaceholder="键" />
           </Form.Item>
           <Form.Item label="脚本" required>
-            <Input.TextArea
-              value={script}
-              onChange={(e) => setScript(e.target.value)}
-              rows={16}
-              spellCheck={false}
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
-              placeholder={DEFAULT_UI_SCRIPT}
+            <ScriptCodeEditor
+              className="ui-case-form-script-monaco"
+              value={script || DEFAULT_UI_SCRIPT}
+              height={360}
+              onChange={setScript}
             />
           </Form.Item>
           <Form.Item name="status" label="状态">
@@ -759,15 +799,44 @@ export default function UiCaseList() {
               maxLength={512}
               onChange={(e) => setLiveName(e.target.value)}
             />
-            <Input.TextArea
+            <ScriptCodeEditor
+              className="ui-case-form-script-monaco"
               value={liveScript}
-              onChange={(e) => setLiveScript(e.target.value)}
-              rows={14}
-              spellCheck={false}
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+              height={320}
+              onChange={setLiveScript}
             />
           </Space>
         )}
+      </Modal>
+
+      <Modal
+        title="AI 改脚本"
+        open={editOpen}
+        onCancel={() => setEditOpen(false)}
+        footer={null}
+        width="min(1200px, 96vw)"
+        destroyOnHidden
+        styles={{
+          body: {
+            padding: 12,
+            height: 'calc(100vh - 120px)',
+            maxHeight: 820,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          },
+        }}
+      >
+        <UiCaseEditAgentPanel
+          projectId={pid}
+          cases={editCases}
+          open={editOpen}
+          onClose={() => setEditOpen(false)}
+          onApplied={() => {
+            qc.invalidateQueries({ queryKey: ['ui-cases', pid] })
+            setSelectedRowKeys([])
+          }}
+        />
       </Modal>
     </div>
   )

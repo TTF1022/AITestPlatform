@@ -18,6 +18,7 @@ export type ApiEnvRecord = {
   secret_keys: string[]
   headers: Record<string, string>
   is_default: boolean
+  created_at?: string
 }
 
 type EnvForm = {

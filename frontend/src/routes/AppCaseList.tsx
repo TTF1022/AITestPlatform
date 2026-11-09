@@ -17,6 +17,7 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import AppStepEditor, { type AppStep } from './AppStepEditor'
 import PageBanner from './PageBanner'
 
@@ -26,6 +27,7 @@ type AppCase = {
   description: string
   steps: AppStep[]
   status: string
+  created_at: string
 }
 
 type AppEnv = {
@@ -187,6 +189,12 @@ export default function AppCaseList() {
       title: '步骤数',
       width: 80,
       render: (_, r) => r.steps?.length ?? 0,
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
     },
     {
       title: '操作',

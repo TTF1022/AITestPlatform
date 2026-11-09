@@ -21,6 +21,7 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { formatBeijing } from '../utils/datetime'
 import PageBanner from './PageBanner'
 
 type Spec = {
@@ -28,6 +29,7 @@ type Spec = {
   name: string
   source_type: string
   summary_json: { title?: string; endpoint_count?: number; base_url?: string } | null
+  created_at: string
 }
 
 type FieldRow = {
@@ -292,6 +294,12 @@ export default function ApiSpecList() {
       title: '摘要',
       render: (_, r) =>
         `${r.summary_json?.title || ''} · ${r.summary_json?.endpoint_count ?? 0} endpoints`,
+    },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => formatBeijing(v),
     },
     {
       title: '操作',

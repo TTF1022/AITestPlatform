@@ -1,4 +1,5 @@
 from app.api.ui_automation.ui_ai import router as ui_ai_router
+from app.api.ui_automation.ui_case_edit_agent import router as ui_case_edit_agent_router
 from app.api.ui_automation.ui_cases import router as ui_cases_router
 from app.api.ui_automation.ui_elements import router as ui_elements_router
 from app.api.ui_automation.ui_envs import router as ui_envs_router
@@ -18,4 +19,5 @@ routers = [
     ui_runs_router,
     ui_ai_router,
     ui_scenario_agent_router,
+    ui_case_edit_agent_router,
 ]

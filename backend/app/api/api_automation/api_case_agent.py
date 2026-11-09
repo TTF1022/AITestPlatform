@@ -195,7 +195,7 @@ def list_sessions(
             ApiCaseAgentSession.project_id == project_id,
             ApiCaseAgentSession.user_id == user.id,
         )
-        .order_by(ApiCaseAgentSession.updated_at.desc())
+        .order_by(ApiCaseAgentSession.id.desc())
         .all()
     )
     return [

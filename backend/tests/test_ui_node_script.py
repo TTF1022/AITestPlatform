@@ -64,12 +64,24 @@ def test_assert_text_truncate_skips_product_domain_tokens():
 
 
 def test_script_shape_detects_python_and_node():
+    from app.services.ui_automation.ui_node_script import script_has_missing_stable_locator
+
     assert is_runnable_ui_script("def run(page):\n    page.goto('/')\n")
     assert not is_node_ui_script("def run(page):\n    pass\n")
     node = "async function run(page, agent) {\n  await page.goto('/');\n}\n"
     assert is_node_ui_script(node)
     assert is_runnable_ui_script(node)
     assert not is_runnable_ui_script("console.log('no')")
+    # Legacy fail-loud scripts still rejected
+    bad = (
+        "async function run(page, agent) {\n"
+        '  throw new Error("缺少稳定 Playwright locator，无法生成 click 步骤");\n'
+        "}\n"
+    )
+    assert script_has_missing_stable_locator(bad)
+    assert not is_runnable_ui_script(bad)
+    mid = "async function run(page, agent) {\n  await agent.aiTap(\"按钮\");\n}\n"
+    assert is_runnable_ui_script(mid)
 
 
 def test_midscene_dump_compiles_login_with_captcha():
@@ -240,8 +252,21 @@ def test_snapshot_ref_not_emitted_as_page_locator():
     assert 'locator("e23")' not in click
 
     click_ref_only = _click_statement({"action": "click", "selector": "e23"})
+    assert "throw new Error" not in click_ref_only
     assert "aiTap" in click_ref_only
     assert 'locator("e23")' not in click_ref_only
+
+    click_midscene = _click_statement(
+        {"action": "click", "driver": "midscene", "locate": "图表放大按钮"}
+    )
+    assert "aiTap" not in click_midscene
+    assert "getByRole" in click_midscene
+    assert "图表放大" in click_midscene
+
+    click_visual_only = _click_statement(
+        {"action": "click", "driver": "midscene", "reason": "完全没有可识别按钮词的冗长说明" * 3}
+    )
+    assert 'agent.aiTap("目标按钮")' in click_visual_only
 
     fill = _fill_statement(
         {"action": "fill", "selector": "e23", "locate": "账号", "value": "admin"},
@@ -250,10 +275,22 @@ def test_snapshot_ref_not_emitted_as_page_locator():
     )
     text = fill if isinstance(fill, str) else "\n".join(fill)
     assert 'locator("e23")' not in text
+    assert "aiInput" not in text
+    assert "getByRole" in text
+
+    fill_ref_only = _fill_statement(
+        {"action": "fill", "selector": "e23", "value": "x"},
+        username="",
+        password="",
+    )
+    fill_text = fill_ref_only if isinstance(fill_ref_only, str) else "\n".join(fill_ref_only)
+    assert "throw new Error" not in fill_text
+    assert "aiInput" in fill_text
 
 
-def test_compile_trace_ref_only_uses_aitap():
+def test_compile_trace_ref_only_falls_back_to_midscene():
     from app.services.ui_automation.ui_cli_explorer import compile_cli_trace_script
+    from app.services.ui_automation.ui_node_script import is_runnable_ui_script
 
     code = compile_cli_trace_script(
         [
@@ -269,4 +306,76 @@ def test_compile_trace_ref_only_uses_aitap():
         start_path="/",
     )
     assert 'locator("e23")' not in code
+    assert "throw new Error" not in code
     assert "aiTap" in code
+    assert is_runnable_ui_script(code)
+
+    # Explore-tagged midscene with recoverable NL locate → Playwright getByRole
+    code2 = compile_cli_trace_script(
+        [
+            {"kind": "goto", "path": "/", "status": "ok", "driver": "playwright"},
+            {
+                "kind": "click",
+                "status": "ok",
+                "driver": "midscene",
+                "locate": "图表放大",
+                "prompt": "图表放大",
+            },
+        ],
+        start_path="/",
+    )
+    assert "aiTap" not in code2
+    assert "getByRole" in code2
+    assert "图表放大" in code2
+    assert is_runnable_ui_script(code2)
+
+
+def test_click_recovered_role_name_emits_getbyrole():
+    from app.services.ui_automation.ui_node_script import _click_statement
+
+    code = _click_statement(
+        {
+            "action": "click",
+            "role": "button",
+            "name": "新建项目",
+            "cli_locator": 'page.getByRole("button", { name: "新建项目" })',
+        }
+    )
+    assert "throw new Error" not in code
+    assert "getByRole" in code
+    assert "新建项目" in code
+
+
+def test_click_midscene_shortens_long_reason():
+    from app.services.ui_automation.ui_node_script import _click_statement, _page_locator_expr
+
+    code = _click_statement(
+        {
+            "action": "click",
+            "driver": "midscene",
+            "reason": "验证码已识别填入，点击登录按钮提交",
+            "locate": "验证码已识别填入，点击登录按钮提交",
+        }
+    )
+    # Named control → Playwright; never ship the full explore reason
+    assert "aiTap" not in code
+    assert "getByRole" in code
+    assert "登录" in code
+    assert "验证码已识别" not in code
+
+    raw = "locator('div').filter({ hasText: /^草稿$/ }).nth(3)"
+    expr = _page_locator_expr(raw)
+    assert expr.startswith("page.locator(")
+    assert 'page.locator("locator(' not in expr
+    assert "filter" in expr
+
+
+def test_click_locate_text_uses_playwright_not_aitap():
+    from app.services.ui_automation.ui_node_script import _click_statement
+
+    code = _click_statement(
+        {"action": "click", "driver": "playwright", "locate": "创建按钮"}
+    )
+    assert "aiTap" not in code
+    assert 'getByRole("button"' in code or "getByRole('button'" in code
+    assert "创建" in code

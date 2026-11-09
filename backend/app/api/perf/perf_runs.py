@@ -114,7 +114,7 @@ def list_runs(
     if status and status.strip():
         filtered = filtered.filter(PerfRun.status == status.strip())
     total = filtered.count()
-    rows = filtered.order_by(PerfRun.updated_at.desc(), PerfRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(PerfRun.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[PerfRunOut](
         items=[PerfRunOut.model_validate(r) for r in rows],
         total=total,

@@ -104,7 +104,7 @@ def list_cases(
     if search and search.strip():
         filtered = filtered.filter(AppCase.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(AppCase.updated_at.desc(), AppCase.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(AppCase.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[AppCaseOut](items=[_case_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

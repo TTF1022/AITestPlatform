@@ -1,15 +1,27 @@
-import { Alert, App, Button, Checkbox, Drawer, Space, Tag, Typography } from 'antd'
+import { Alert, App, Button, Checkbox, Drawer, Image, Space, Tag, Typography } from 'antd'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { apiJson, ApiError } from '../api/client'
+import { apiFetch, apiJson, ApiError } from '../api/client'
 import { eventScreenshotKey, ExploreShotRail } from './ExploreShotThumb'
+import ScriptCodeEditor from './ScriptCodeEditor'
+
+export type UiRunFixPatch = {
+  kind?: 'replace'
+  old?: string
+  new?: string
+  rationale?: string
+}
 
 export type UiRunFixPlan = {
+  category?: string
+  recommended_action?: 'patch_script' | 'explore_repair' | 'fix_env' | 'file_bug' | 'rerun_only'
+  apply_mode?: 'none' | 'patch' | 'replace'
   summary?: string
   likely_causes?: string[]
   changes?: string[]
   warnings?: string[]
+  suggested_patches?: UiRunFixPatch[]
   suggested_script?: string
 }
 
@@ -32,6 +44,8 @@ export type UiRunFixSession = {
   patch_message?: string
   rerun_id?: number | null
   explore_session_id?: number | null
+  failure_screenshot_key?: string | null
+  failure_step_id?: number | null
   events?: FixEvent[]
 }
 
@@ -46,6 +60,24 @@ type UiRunStepInfo = {
   action: string
   status: string
   error_message: string
+}
+
+const CATEGORY_LABEL: Record<string, string> = {
+  locator_drift: '定位漂移',
+  timing_wait: '等待/时机',
+  assertion_mismatch: '断言不匹配',
+  auth_env: '环境/账号',
+  product_bug: '产品缺陷',
+  flake_infra: '抖动/基建',
+  nav_flow: '流程漂移',
+}
+
+const ACTION_LABEL: Record<string, string> = {
+  patch_script: '建议局部改脚本',
+  explore_repair: '已重新探索并生成脚本',
+  fix_env: '建议检查环境/账号，不改脚本',
+  file_bug: '疑似产品问题，不改脚本',
+  rerun_only: '建议重试，不改脚本',
 }
 
 function errText(ex: unknown): string {
@@ -74,6 +106,12 @@ function summarizeSnapshot(text: string): string {
   return '已获取页面结构'
 }
 
+function stripLeadingAction(body: string, action: string): string {
+  const re = new RegExp(`^(?:用例\\s+\\S+\\s+·\\s+)?${action}\\b\\s*`, 'i')
+  const rest = body.replace(re, '').replace(/^[·\s]+/, '').trim()
+  return rest || body
+}
+
 function classifyLog(text: string): { kind: LogKind; label: string; body: string } | null {
   const t = text.trim()
   if (!t) return null
@@ -86,15 +124,78 @@ function classifyLog(text: string): { kind: LogKind; label: string; body: string
   }
   const stripped = t.replace(/^LangGraph：/, '')
   if (/^decide\b/i.test(stripped)) {
-    const body = stripped.replace(/^decide\s*/, '')
-    const act = body.match(/(?:^用例\s+\S+\s+·\s+)?(fill|click|goto|press|done)\b/i)
-    return { kind: 'action', label: (act?.[1] || 'decide').toLowerCase(), body }
+    const raw = stripped.replace(/^decide\s*/, '')
+    const act = raw.match(/(?:^用例\s+\S+\s+·\s+)?(fill|click|goto|press|done)\b/i)
+    const label = (act?.[1] || 'decide').toLowerCase()
+    return { kind: 'action', label, body: stripLeadingAction(raw, label) }
   }
   const head = stripped.match(/^(fill|click|goto|press)\b/i)
   if (head) {
-    return { kind: 'action', label: head[1].toLowerCase(), body: stripped }
+    const label = head[1].toLowerCase()
+    return { kind: 'action', label, body: stripLeadingAction(stripped, label) }
   }
   return { kind: 'system', label: '', body: stripped }
+}
+
+function dedupeVisibleLogs(
+  rows: Array<{ id: string; kind: LogKind; label: string; body: string }>,
+): Array<{ id: string; kind: LogKind; label: string; body: string }> {
+  const out: Array<{ id: string; kind: LogKind; label: string; body: string }> = []
+  for (const row of rows) {
+    const prev = out[out.length - 1]
+    if (
+      prev &&
+      prev.kind === row.kind &&
+      prev.label === row.label &&
+      prev.body === row.body
+    ) {
+      continue
+    }
+    if (
+      prev &&
+      row.kind === 'snapshot' &&
+      prev.kind === 'snapshot' &&
+      prev.body === row.body
+    ) {
+      continue
+    }
+    out.push(row)
+  }
+  return out
+}
+
+function syncApplyDefaults(plan: UiRunFixPlan | null | undefined): { applyPatch: boolean; rerun: boolean } {
+  const mode = plan?.apply_mode || 'replace'
+  if (mode === 'none') {
+    const action = plan?.recommended_action
+    return { applyPatch: false, rerun: action === 'rerun_only' || action === 'fix_env' }
+  }
+  return { applyPatch: Boolean(plan?.suggested_script?.trim()), rerun: true }
+}
+
+function FailureShot({
+  projectId,
+  runId,
+  stepId,
+}: {
+  projectId: number
+  runId: number
+  stepId: number
+}) {
+  const q = useQuery({
+    queryKey: ['ui-fix-fail-shot', projectId, runId, stepId],
+    queryFn: async () => {
+      const res = await apiFetch(
+        `/api/v1/projects/${projectId}/ui-runs/${runId}/steps/${stepId}/screenshot`,
+      )
+      if (!res.ok) throw new Error('截图加载失败')
+      const blob = await res.blob()
+      return URL.createObjectURL(blob)
+    },
+  })
+  if (q.isLoading) return <Typography.Text type="secondary">加载失败截图…</Typography.Text>
+  if (!q.data) return null
+  return <Image src={q.data} width={280} alt="failure screenshot" />
 }
 
 export function useUiRunFix(projectId: number, runId: number | null) {
@@ -110,17 +211,24 @@ export function useUiRunFix(projectId: number, runId: number | null) {
     queryKey: ['ui-run-fix', projectId, runId, session?.id],
     queryFn: () =>
       apiJson<UiRunFixSession>(`/api/v1/projects/${projectId}/ui-runs/${runId}/ai-fix/${session!.id}`),
-    enabled: open && runId != null && Boolean(session?.id) && session?.status === 'exploring',
+    enabled:
+      open &&
+      runId != null &&
+      Boolean(session?.id) &&
+      (session?.status === 'exploring' || session?.status === 'analyzing'),
     refetchInterval: 1500,
   })
 
   useEffect(() => {
     if (!poll.data) return
     setSession(poll.data)
-    const hasScript = Boolean(poll.data.plan?.suggested_script?.trim())
-    if (poll.data.status === 'awaiting_confirm') setApplyPatch(hasScript)
+    if (poll.data.status === 'awaiting_confirm') {
+      const defaults = syncApplyDefaults(poll.data.plan)
+      setApplyPatch(defaults.applyPatch)
+      setRerun(defaults.rerun)
+    }
     if (poll.data.status === 'error') {
-      message.error(poll.data.error_message || '重新探索失败')
+      message.error(poll.data.error_message || '修复失败')
     }
   }, [poll.data, message])
 
@@ -137,10 +245,11 @@ export function useUiRunFix(projectId: number, runId: number | null) {
         { method: 'POST', body: '{}' },
       )
       setSession(next)
-      const hasScript = Boolean(next.plan?.suggested_script?.trim())
-      setApplyPatch(hasScript)
+      const defaults = syncApplyDefaults(next.plan)
+      setApplyPatch(defaults.applyPatch)
+      setRerun(defaults.rerun)
       if (next.status === 'error') {
-        message.error(next.error_message || '重新探索失败')
+        message.error(next.error_message || '修复失败')
       }
     } catch (e) {
       message.error(errText(e))
@@ -182,7 +291,13 @@ export function useUiRunFix(projectId: number, runId: number | null) {
         onApplied?.(next.rerun_id ?? null)
         setOpen(false)
       } else if (next.patch_message) {
-        message.warning(next.patch_message)
+        if (next.rerun_id != null) {
+          message.success(next.patch_message)
+          void qc.invalidateQueries({ queryKey: ['ui-run', projectId] })
+          onApplied?.(next.rerun_id)
+        } else {
+          message.warning(next.patch_message)
+        }
         setOpen(false)
       }
     } catch (e) {
@@ -231,11 +346,18 @@ export function UiRunFixPanel({
   onConfirm: (action: 'confirm' | 'cancel') => void
   onClose: () => void
 }) {
-  const exploring = session?.status === 'exploring' || (open && !session && busy)
+  const analyzing = session?.status === 'analyzing' || (open && !session && busy)
+  const exploring = session?.status === 'exploring'
+  const failed = session?.status === 'error'
   const ready = session?.status === 'awaiting_confirm'
+  const plan = session?.plan
+  const applyMode = plan?.apply_mode || 'replace'
+  const canWrite = applyMode === 'patch' || applyMode === 'replace'
   const canConfirm = ready && !busy
-  const canCancel = Boolean(session && (exploring || ready) && !busy)
-  const suggested = session?.plan?.suggested_script || ''
+  const canCancel = Boolean(session && (analyzing || exploring || ready || failed) && !busy)
+  const suggested = plan?.suggested_script || ''
+  const showSuggested = canWrite && Boolean(suggested.trim()) && suggested !== session?.current_script
+  const failMessage = (session?.error_message || '').trim() || '修复失败'
   const logBoxRef = useRef<HTMLDivElement | null>(null)
   const visibleLogs = useMemo(() => {
     const rows: Array<{ id: string; kind: LogKind; label: string; body: string }> = []
@@ -245,7 +367,7 @@ export function UiRunFixPanel({
       if (!classified || classified.kind === 'shot') continue
       rows.push({ id: `${ev.ts || i}-${i}`, ...classified })
     }
-    return rows
+    return dedupeVisibleLogs(rows)
   }, [session?.events])
   const shotKeys = useMemo(() => {
     const keys: string[] = []
@@ -261,24 +383,45 @@ export function UiRunFixPanel({
     if (el) el.scrollTop = el.scrollHeight
   }, [visibleLogs.length])
 
+  const drawerTitle = failed
+    ? '修复失败'
+    : analyzing
+      ? '正在分析失败原因'
+      : exploring
+        ? '正在重新探索'
+        : 'AI 修复建议'
+
+  const confirmLabel = !canWrite
+    ? rerun
+      ? '确认并试跑'
+      : '知道了'
+    : applyPatch
+      ? rerun
+        ? '确认写入并试跑'
+        : '确认并写入'
+      : '确认'
+
   return (
     <Drawer
-      title={exploring ? '正在重新探索' : 'AI 修复建议'}
+      title={drawerTitle}
       open={open}
       onClose={onClose}
       width={ready ? 560 : 720}
       destroyOnHidden
       zIndex={zIndex}
     >
-      {exploring ? (
+      {failed ? (
+        <Alert type="error" showIcon style={{ marginBottom: 16 }} message={failMessage} />
+      ) : null}
+      {!failed && analyzing ? (
+        <Typography.Paragraph type="secondary">正在分析失败原因…</Typography.Paragraph>
+      ) : null}
+      {!failed && exploring ? (
         <Typography.Paragraph type="secondary">
           正在按原环境重新探索页面，完成后才会给出修改建议。
         </Typography.Paragraph>
       ) : null}
-      {session?.error_message && session.status === 'error' ? (
-        <Alert type="error" showIcon style={{ marginBottom: 16 }} message={session.error_message} />
-      ) : null}
-      {(exploring || visibleLogs.length > 0 || shotKeys.length > 0) && (
+      {!failed && (exploring || visibleLogs.length > 0 || shotKeys.length > 0) && (
         <div className="testcase-automate-explore ui-run-fix-explore">
           <div className="testcase-automate-log" ref={logBoxRef}>
             {visibleLogs.length === 0 ? (
@@ -304,74 +447,138 @@ export function UiRunFixPanel({
           ) : null}
         </div>
       )}
-      {ready && session?.plan?.summary ? (
-        <Typography.Paragraph>{session.plan.summary}</Typography.Paragraph>
+      {ready && plan ? (
+        <Space wrap style={{ marginBottom: 12 }}>
+          {plan.category ? (
+            <Tag color="blue">{CATEGORY_LABEL[plan.category] || plan.category}</Tag>
+          ) : null}
+          {plan.recommended_action ? (
+            <Tag>{ACTION_LABEL[plan.recommended_action] || plan.recommended_action}</Tag>
+          ) : null}
+        </Space>
       ) : null}
-      {ready && (session?.plan?.likely_causes ?? []).length > 0 && (
+      {ready && session?.failure_step_id != null && session.failure_screenshot_key ? (
+        <div style={{ marginBottom: 12 }}>
+          <Typography.Text strong>失败截图</Typography.Text>
+          <div style={{ marginTop: 8 }}>
+            <FailureShot
+              projectId={projectId}
+              runId={session.run_id}
+              stepId={session.failure_step_id}
+            />
+          </div>
+        </div>
+      ) : null}
+      {ready && plan?.summary ? (
+        <Typography.Paragraph>{plan.summary}</Typography.Paragraph>
+      ) : null}
+      {ready && (plan?.likely_causes ?? []).length > 0 && (
         <div style={{ marginBottom: 12 }}>
           <Typography.Text strong>可能原因</Typography.Text>
           <ul>
-            {(session?.plan?.likely_causes ?? []).map((item, i) => (
+            {(plan?.likely_causes ?? []).map((item, i) => (
               <li key={i}>{item}</li>
             ))}
           </ul>
         </div>
       )}
-      {ready && (session?.plan?.changes ?? []).length > 0 && (
+      {ready && (plan?.suggested_patches ?? []).length > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <Typography.Text strong>局部修补</Typography.Text>
+          <ul>
+            {(plan?.suggested_patches ?? []).map((p, i) => (
+              <li key={i}>
+                {p.rationale || '替换片段'}
+                {p.old ? (
+                  <Typography.Paragraph
+                    type="secondary"
+                    style={{ marginBottom: 0, whiteSpace: 'pre-wrap', fontSize: 12 }}
+                  >
+                    {p.old.slice(0, 120)}
+                    {p.old.length > 120 ? '…' : ''}
+                    {' → '}
+                    {(p.new || '').slice(0, 120)}
+                    {(p.new || '').length > 120 ? '…' : ''}
+                  </Typography.Paragraph>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {ready && (plan?.changes ?? []).length > 0 && (
         <div style={{ marginBottom: 12 }}>
           <Typography.Text strong>拟修改</Typography.Text>
           <ul>
-            {(session?.plan?.changes ?? []).map((item, i) => (
+            {(plan?.changes ?? []).map((item, i) => (
               <li key={i}>{item}</li>
             ))}
           </ul>
         </div>
       )}
-      {ready && (session?.plan?.warnings ?? []).length > 0 && (
+      {ready && (plan?.warnings ?? []).length > 0 && (
         <Alert
           type="warning"
           showIcon
           style={{ marginBottom: 12 }}
-          message={(session?.plan?.warnings ?? []).join('；')}
+          message={(plan?.warnings ?? []).join('；')}
         />
       )}
-      {ready && session?.current_script ? (
+      {ready && canWrite && session?.current_script ? (
         <>
           <div className="ui-run-fix-script-label">当前脚本</div>
-          <pre className="ui-run-fix-script">{session.current_script}</pre>
+          <ScriptCodeEditor
+            className="ui-run-fix-script-monaco"
+            value={session.current_script}
+            readOnly
+            height={220}
+          />
         </>
       ) : null}
-      {ready && suggested ? (
+      {ready && showSuggested ? (
         <>
           <div className="ui-run-fix-script-label">建议脚本</div>
-          <pre className="ui-run-fix-script">{suggested}</pre>
+          <ScriptCodeEditor
+            className="ui-run-fix-script-monaco"
+            value={suggested}
+            readOnly
+            height={220}
+          />
         </>
       ) : null}
       <Space wrap style={{ marginTop: 16 }}>
         {ready ? (
           <>
-            <Checkbox
-              checked={applyPatch}
-              disabled={busy || !suggested}
-              onChange={(e) => onApplyPatchChange(e.target.checked)}
-            >
-              确认时写入修补
-            </Checkbox>
+            {canWrite ? (
+              <Checkbox
+                checked={applyPatch}
+                disabled={busy || !suggested}
+                onChange={(e) => onApplyPatchChange(e.target.checked)}
+              >
+                确认时写入修补
+              </Checkbox>
+            ) : null}
             <Checkbox
               checked={rerun}
-              disabled={busy || !applyPatch}
+              disabled={busy || (canWrite && !applyPatch)}
               onChange={(e) => onRerunChange(e.target.checked)}
             >
-              写入后再试跑
+              {canWrite ? '写入后再试跑' : '确认后再试跑'}
             </Checkbox>
             <Button type="primary" disabled={!canConfirm} loading={busy} onClick={() => onConfirm('confirm')}>
-              {applyPatch ? (rerun ? '确认写入并试跑' : '确认并写入') : '确认'}
+              {confirmLabel}
             </Button>
           </>
         ) : null}
-        <Button disabled={!canCancel} onClick={() => onConfirm('cancel')}>
-          取消
-        </Button>
+        {failed ? (
+          <Button type="primary" onClick={onClose}>
+            关闭
+          </Button>
+        ) : (
+          <Button disabled={!canCancel || analyzing} onClick={() => onConfirm('cancel')}>
+            取消
+          </Button>
+        )}
       </Space>
     </Drawer>
   )

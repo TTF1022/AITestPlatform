@@ -264,6 +264,7 @@ export default function AiGenerate() {
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [notices, setNotices] = useState<ChatBubble[]>([])
   const [thinking, setThinking] = useState<string | null>(null)
+  const [streamPreview, setStreamPreview] = useState('')
   const [generatedCases, setGeneratedCases] = useState<GeneratedCase[]>([])
   const [writingMode, setWritingMode] = useState<null | 'all' | 'batch' | number>(null)
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([])
@@ -483,7 +484,7 @@ export default function AiGenerate() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [displayMessages, busy, thinking])
+  }, [displayMessages, busy, thinking, streamPreview])
 
   function pushNotice(role: ChatBubble['role'], content: string) {
     setNotices((prev) => [
@@ -519,7 +520,8 @@ export default function AiGenerate() {
     const nextMessages: ChatMsg[] = [...chatMessages, { role: 'user', content: text }]
 
     setBusy(true)
-    setThinking('正在生成用例…')
+    setThinking('等待中…')
+    setStreamPreview('')
     setPendingUser(text)
     setInput('')
 
@@ -559,6 +561,11 @@ export default function AiGenerate() {
         (event) => {
           if (event.type === 'status' && typeof event.message === 'string') {
             setThinking(event.message)
+            return
+          }
+          if (event.type === 'delta' && typeof event.content === 'string') {
+            streamAcc.assistantText += event.content
+            setStreamPreview(streamAcc.assistantText)
             return
           }
           if (event.type === 'review') {
@@ -611,6 +618,7 @@ export default function AiGenerate() {
     } finally {
       setBusy(false)
       setThinking(null)
+      setStreamPreview('')
     }
   }
 
@@ -1396,8 +1404,20 @@ export default function AiGenerate() {
             {busy && (
               <div className="api-scenario-agent-bubble api-scenario-agent-bubble--assistant">
                 <div className="api-scenario-agent-bubble-role">助手</div>
-                <div className="api-scenario-agent-bubble-body muted">
-                  {thinking || '思考中…'}
+                <div className="api-scenario-agent-bubble-body">
+                  <div className="muted">{thinking || '思考中…'}</div>
+                  {streamPreview ? (
+                    <pre
+                      style={{
+                        margin: '8px 0 0',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                        fontFamily: 'inherit',
+                      }}
+                    >
+                      {streamPreview}
+                    </pre>
+                  ) : null}
                 </div>
               </div>
             )}

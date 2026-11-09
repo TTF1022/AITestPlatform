@@ -185,7 +185,7 @@ def list_libraries(
     libs = (
         db.query(KnowledgeLibrary)
         .filter(KnowledgeLibrary.project_id == project_id)
-        .order_by(KnowledgeLibrary.updated_at.desc(), KnowledgeLibrary.id.desc())
+        .order_by(KnowledgeLibrary.id.desc())
         .all()
     )
     return [_library_out(db, lib) for lib in libs]
@@ -316,7 +316,7 @@ def list_library_documents(
         KnowledgeDocument.library_id == library_id,
     )
     q = _apply_doc_category_filters(q, category=category, uncategorized=uncategorized)
-    return q.order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id.desc()).all()
+    return q.order_by(KnowledgeDocument.id.desc()).all()
 
 
 @router.post("/libraries/{library_id}/upload", response_model=KnowledgeDocOut, status_code=201)
@@ -373,7 +373,7 @@ def list_documents(
 ):
     q = db.query(KnowledgeDocument).filter(KnowledgeDocument.project_id == project_id)
     q = _apply_doc_category_filters(q, category=category, uncategorized=uncategorized)
-    return q.order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id.desc()).all()
+    return q.order_by(KnowledgeDocument.id.desc()).all()
 
 
 @router.get("/chunks", response_model=list[IndexChunkOut])

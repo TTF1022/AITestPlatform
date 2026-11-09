@@ -61,10 +61,10 @@ def chromium_launch_args(*, cdp_port: int | None = None) -> list[str]:
 
 def _node_ready(*, script_name: str = "explore.mjs") -> str | None:
     script = _RUNNER_DIR / script_name
-    modules = _RUNNER_DIR / "node_modules" / "@midscene" / "web"
-    playwright_test = _RUNNER_DIR / "node_modules" / "@playwright" / "test"
     if not script.is_file():
         return f"未找到 {script}"
+    modules = _RUNNER_DIR / "node_modules" / "@midscene" / "web"
+    playwright_test = _RUNNER_DIR / "node_modules" / "@playwright" / "test"
     if not modules.is_dir() or not playwright_test.is_dir():
         missing = modules if not modules.is_dir() else playwright_test
         return (
@@ -275,6 +275,33 @@ def midscene_query_over_cdp(
         on_log=on_log,
     )
     return str(result.get("text") or "").strip()
+
+
+def captcha_ocr_over_cdp(
+    *,
+    cdp_endpoint: str,
+    model_config: dict[str, str] | None = None,
+    timeout_ms: int = 30000,
+    prefer_midscene: bool = False,
+    on_log: Callable[[str], None] | None = None,
+) -> str:
+    """Screenshot / data-URI captcha OCR on the live CDP page (same browser as CLI)."""
+    timeout_sec = max(60, int(timeout_ms / 1000) * 3)
+    result = _run_node(
+        "captcha-ocr-cdp.mjs",
+        {
+            "cdpEndpoint": cdp_endpoint,
+            "timeoutMs": timeout_ms,
+            "preferMidscene": prefer_midscene,
+            "modelConfig": model_config or _active_model_config(),
+        },
+        timeout_sec=timeout_sec,
+        on_log=on_log,
+    )
+    text = str(result.get("text") or "").strip()
+    if not text:
+        raise RuntimeError(str(result.get("error") or "captcha ocr empty")[:500])
+    return text
 
 
 def explore_with_midscene(

@@ -300,3 +300,35 @@ def test_normalize_case_plan_rejects_foreign_definition():
     )
     assert plan is None
     assert errs
+
+
+def test_normalize_case_plan_upgrades_openapi_path_braces():
+    from app.services.api_automation.api_case_agent_graph import normalize_case_plan
+
+    plan, errs = normalize_case_plan(
+        {
+            "title": "orders",
+            "groups": [
+                {
+                    "definition_id": 1,
+                    "method": "GET",
+                    "path": "/orders/{orderId}",
+                    "cases": [
+                        {
+                            "name": "get order",
+                            "path": "/orders/{orderId}",
+                            "assertions": [{"type": "status", "expected": 200}],
+                        }
+                    ],
+                }
+            ],
+        },
+        allowed_definition_ids={1},
+        catalog_by_id={
+            1: {"id": 1, "name": "GetOrder", "method": "GET", "path": "/orders/{{orderId}}"}
+        },
+    )
+    assert errs == []
+    assert plan is not None
+    assert plan["groups"][0]["path"] == "/orders/{{orderId}}"
+    assert plan["groups"][0]["cases"][0]["path"] == "/orders/{{orderId}}"

@@ -16,11 +16,16 @@ from app.schemas.api_automation.api_assets import (
     ApiDefinitionUpdate,
 )
 from app.schemas.api_automation.api_automation import ApiCaseOut
-from app.schemas.page import Page
+from app.schemas.page import BatchDeleteOut, BatchDeleteRequest, Page
 from app.services.api_automation import api_case_gen as case_gen_svc
 from app.services.api_automation import api_definitions as def_svc
 from app.services.project import modules as module_svc
-from app.user_messages import API_DEFINITION_NOT_FOUND, API_SPEC_NOT_FOUND
+from app.user_messages import (
+    API_DEFINITION_NOT_FOUND,
+    API_SPEC_NOT_FOUND,
+    BATCH_DELETE_EMPTY,
+    BATCH_DELETE_LIMIT,
+)
 
 router = APIRouter(prefix="/projects/{project_id}/api-definitions", tags=["api-definitions"])
 
@@ -219,6 +224,42 @@ def sync_from_spec(
     return {"created": created, "updated": updated, "ids": ids, "count": len(ids)}
 
 
+def _dedupe_batch_delete_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ids:
+        cid = int(raw)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cid)
+    if not out:
+        raise AppError("bad_request", BATCH_DELETE_EMPTY, status_code=400)
+    if len(out) > 100:
+        raise AppError("bad_request", BATCH_DELETE_LIMIT, status_code=400)
+    return out
+
+
+@router.post("/batch-delete", response_model=BatchDeleteOut)
+def batch_delete_definitions(
+    project_id: int,
+    body: BatchDeleteRequest,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("admin")),
+) -> BatchDeleteOut:
+    ids = _dedupe_batch_delete_ids(body.ids)
+    rows = (
+        db.query(ApiDefinition)
+        .filter(ApiDefinition.project_id == project_id, ApiDefinition.id.in_(ids))
+        .all()
+    )
+    deleted = len(rows)
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return BatchDeleteOut(deleted=deleted)
+
+
 @router.get("/{api_id}", response_model=ApiDefinitionOut)
 def get_definition(
     project_id: int,
@@ -380,7 +421,7 @@ def list_cases_for_definition(
     rows = (
         db.query(ApiCase)
         .filter(ApiCase.project_id == project_id, ApiCase.api_id == api_id)
-        .order_by(ApiCase.updated_at.desc(), ApiCase.id.desc())
+        .order_by(ApiCase.id.desc())
         .all()
     )
     return [_case_out(r) for r in rows]

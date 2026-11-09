@@ -181,6 +181,48 @@ class UiAiExploreJob(Base, TimestampMixin):
     creator_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
 
+class UiCaseEditAgentSession(Base, TimestampMixin):
+    """Conversational edit agent for existing UiCase scripts (LLM revise → confirm write-back)."""
+
+    __tablename__ = "ui_case_edit_agent_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    thread_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="running")
+    prompt: Mapped[str] = mapped_column(Text, default="")
+    case_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    base_snapshots_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    messages_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    plan_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    applied_case_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+
+
+class UiRunFixSession(Base, TimestampMixin):
+    """AI fix session: triage → optional explore/patch → human confirm."""
+
+    __tablename__ = "ui_run_fix_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("ui_runs.id", ondelete="CASCADE"), index=True)
+    case_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="analyzing", index=True)
+    plan_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    triage_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    current_script: Mapped[str] = mapped_column(Text, default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    patch_message: Mapped[str] = mapped_column(Text, default="")
+    rerun_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    explore_session_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    failure_screenshot_key: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    failure_step_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+
 class UiRunStep(Base, TimestampMixin):
     __tablename__ = "ui_run_steps"
 

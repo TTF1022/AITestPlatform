@@ -486,11 +486,24 @@ class UiRunStepOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class UiRunFixPatch(BaseModel):
+    kind: Literal["replace"] = "replace"
+    old: str = ""
+    new: str = ""
+    rationale: str = ""
+
+
 class UiRunFixPlan(BaseModel):
+    category: str = ""
+    recommended_action: Literal[
+        "patch_script", "explore_repair", "fix_env", "file_bug", "rerun_only"
+    ] = "explore_repair"
+    apply_mode: Literal["none", "patch", "replace"] = "replace"
     summary: str = ""
     likely_causes: list[str] = Field(default_factory=list)
     changes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    suggested_patches: list[UiRunFixPatch] = Field(default_factory=list)
     suggested_script: str = ""
 
 
@@ -511,6 +524,8 @@ class UiRunFixOut(BaseModel):
     patch_message: str = ""
     rerun_id: int | None = None
     explore_session_id: int | None = None
+    failure_screenshot_key: str | None = None
+    failure_step_id: int | None = None
     events: list[dict[str, Any]] = Field(default_factory=list)
 
 

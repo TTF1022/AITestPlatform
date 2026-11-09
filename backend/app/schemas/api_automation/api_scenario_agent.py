@@ -59,6 +59,10 @@ class ScenarioAgentSessionOut(BaseModel):
     updated_at: datetime
 
 
+class ScenarioAgentPreviewStepsOut(BaseModel):
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class ScenarioTriageConfirm(BaseModel):
     action: Literal["confirm", "cancel"]
     apply_patch: bool = False

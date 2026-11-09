@@ -36,11 +36,13 @@ def _project(token: str, name: str = "Scen") -> int:
     return r.json()["id"]
 
 
-def _create_def(client: TestClient, h: dict, pid: int, name: str, method: str, path: str) -> int:
+def _create_def(
+    client: TestClient, h: dict, pid: int, name: str, method: str, path: str, **extra
+) -> int:
     r = client.post(
         f"/api/v1/projects/{pid}/api-definitions/",
         headers=h,
-        json={"name": name, "method": method, "path": path, "status": "active"},
+        json={"name": name, "method": method, "path": path, "status": "active", **extra},
     )
     assert r.status_code == 201, r.text
     return r.json()["id"]
@@ -1007,4 +1009,114 @@ def test_scenario_agent_session_list_delete_isolation(mock_llm, monkeypatch):
     )
     assert r_del.status_code == 204
     assert client.get(f"/api/v1/projects/{pid}/api-scenario-agent/sessions", headers=h_a).json() == []
+
+
+@patch("app.services.api_automation.api_scenario_llm.llm.chat_complete")
+def test_scenario_agent_preview_steps_no_write(mock_llm, monkeypatch):
+    """preview-steps materializes request fields without writing a suite."""
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    _user("scen_preview", "p")
+    tok = _login("scen_preview", "p")
+    pid = _project(tok, "PreviewScen")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    d1 = _create_def(
+        client,
+        h,
+        pid,
+        "登录",
+        "POST",
+        "/login",
+        body_type="json",
+        body='{"username":"a","password":"b"}',
+        headers={"Content-Type": "application/json"},
+    )
+    d2 = _create_def(client, h, pid, "查我", "GET", "/me")
+
+    mock_llm.return_value = json.dumps(
+        {
+            "title": "登录后查我",
+            "summary": "预览物化",
+            "steps": [
+                {
+                    "id": "s1",
+                    "definition_id": d1,
+                    "definition_name": "登录",
+                    "on_pass": "s2",
+                    "on_fail": "end",
+                    "extract_hints": ["token"],
+                    "consume_hints": [],
+                    "rationale": "产出 token",
+                },
+                {
+                    "id": "s2",
+                    "definition_id": d2,
+                    "definition_name": "查我",
+                    "on_pass": "end",
+                    "on_fail": "end",
+                    "extract_hints": [],
+                    "consume_hints": [
+                        {
+                            "var": "token",
+                            "from_step": "s1",
+                            "in": "header",
+                            "key": "Authorization",
+                            "template": "Bearer {{token}}",
+                        }
+                    ],
+                    "rationale": "带 token",
+                },
+            ],
+            "warnings": [],
+        },
+        ensure_ascii=False,
+    )
+
+    before = client.get(f"/api/v1/projects/{pid}/api-suites/?page=1&page_size=100", headers=h)
+    n_before = before.json()["total"]
+
+    cr = client.post(
+        f"/api/v1/projects/{pid}/api-scenario-agent/sessions",
+        headers=h,
+        json={"definition_ids": [d1, d2]},
+    )
+    assert cr.status_code == 201, cr.text
+    sid = cr.json()["id"]
+    assert cr.json()["status"] == "awaiting_confirm"
+
+    prev = client.get(
+        f"/api/v1/projects/{pid}/api-scenario-agent/sessions/{sid}/preview-steps",
+        headers=h,
+    )
+    assert prev.status_code == 200, prev.text
+    steps = prev.json()["steps"]
+    assert len(steps) == 2
+    by_id = {s["id"]: s for s in steps}
+
+    s1 = by_id["s1"]
+    assert s1["method"] == "POST"
+    assert s1["path"] == "/login"
+    assert s1.get("body_type") == "json"
+    assert "username" in (s1.get("body") or "")
+    assert any(ex.get("name") == "token" for ex in (s1.get("extractors") or []))
+    assert s1.get("extract_hints") == ["token"]
+
+    s2 = by_id["s2"]
+    assert s2["method"] == "GET"
+    assert (s2.get("headers") or {}).get("Authorization") == "Bearer {{token}}"
+    assert s2.get("consume_hints")
+    assert s2.get("on_pass") == "end"
+
+    after = client.get(f"/api/v1/projects/{pid}/api-suites/?page=1&page_size=100", headers=h)
+    assert after.json()["total"] == n_before
+    assert client.get(
+        f"/api/v1/projects/{pid}/api-scenario-agent/sessions/{sid}", headers=h
+    ).json()["suite_id"] is None
+
+    empty = client.get(
+        f"/api/v1/projects/{pid}/api-scenario-agent/sessions/999999/preview-steps",
+        headers=h,
+    )
+    assert empty.status_code == 404
 

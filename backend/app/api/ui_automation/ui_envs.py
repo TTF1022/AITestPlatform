@@ -137,7 +137,7 @@ def list_envs(
     if search and search.strip():
         filtered = filtered.filter(UiEnvironment.name.like(f"%{search.strip()}%"))
     total = filtered.count()
-    rows = filtered.order_by(UiEnvironment.updated_at.desc(), UiEnvironment.id.desc()).offset((p - 1) * ps).limit(ps).all()
+    rows = filtered.order_by(UiEnvironment.id.desc()).offset((p - 1) * ps).limit(ps).all()
     return Page[UiEnvOut](items=[_env_out(r) for r in rows], total=total, page=p, page_size=ps)
 
 

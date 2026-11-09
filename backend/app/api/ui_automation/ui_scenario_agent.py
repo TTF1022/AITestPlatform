@@ -223,7 +223,7 @@ def list_sessions(
             UiScenarioAgentSession.project_id == project_id,
             UiScenarioAgentSession.user_id == user.id,
         )
-        .order_by(UiScenarioAgentSession.updated_at.desc())
+        .order_by(UiScenarioAgentSession.id.desc())
         .all()
     )
     return [
@@ -247,11 +247,11 @@ def create_session(
     user: User = Depends(get_current_user),
 ) -> UiScenarioAgentSessionOut:
     llm_cfg = get_llm_runtime(db)
-    engine = "midscene"
+    engine = body.engine if body.engine in ("midscene", "playwright") else "midscene"
     if not llm_cfg.api_key.strip():
         raise AppError("bad_request", "未配置 LLM API Key", status_code=400)
     midscene = get_midscene_runtime(db)
-    if not midscene.api_key.strip() and not llm_cfg.api_key.strip():
+    if engine != "playwright" and not midscene.api_key.strip() and not llm_cfg.api_key.strip():
         raise AppError(
             "bad_request",
             "未配置 Midscene 模型 API Key，请在系统 AI 配置中填写",
@@ -305,6 +305,13 @@ def create_session(
     account_name = (
         (body.account_name or "").strip() or None if session_auth == "account" else None
     )
+    script_layout = (
+        body.script_layout if body.script_layout in ("scenario", "cases") else "scenario"
+    )
+    # Bound functional case always produces one script; free-text scenario likewise.
+    single_case = body.testcase_id is not None or script_layout == "scenario"
+    if body.testcase_id is not None:
+        script_layout = "scenario"
     row = UiScenarioAgentSession(
         project_id=project_id,
         user_id=user.id,
@@ -322,6 +329,8 @@ def create_session(
             "_auth_mode": session_auth,
             "_account_name": account_name,
             "_execution_mode": execution_mode,
+            "_script_layout": script_layout,
+            "_single_case": single_case,
         },
         credentials_json=creds or None,
         events_json=[],
@@ -418,6 +427,7 @@ def post_message(
         db,
         row,
         body.content.strip(),
+        case_id=(body.case_id or "").strip(),
         llm_cfg=llm_cfg,
         enqueue_explore=_enqueue,
     )

@@ -6,7 +6,6 @@ import {
   Descriptions,
   Drawer,
   Image,
-  Input,
   Space,
   Table,
   Tag,
@@ -18,6 +17,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { apiFetch, apiJson, ApiError } from '../api/client'
+import ScriptCodeEditor from '../components/ScriptCodeEditor'
 import { formatBeijing } from '../utils/datetime'
 import { UiRunFixPanel, useUiRunFix } from '../components/UiRunFixPanel'
 import PageBanner from './PageBanner'
@@ -221,12 +221,11 @@ function UiCaseScriptDrawer({
           <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
             编辑并保存将写入用例脚本；本次执行记录不会改变。
           </Typography.Paragraph>
-          <Input.TextArea
+          <ScriptCodeEditor
+            className="ui-run-detail-script-monaco"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            autoSize={{ minRows: 18, maxRows: 36 }}
-            style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: 12 }}
-            spellCheck={false}
+            height="min(60vh, 480px)"
+            onChange={setDraft}
           />
         </>
       )}

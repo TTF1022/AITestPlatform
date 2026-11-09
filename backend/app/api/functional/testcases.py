@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session, selectinload
 from app.deps import get_current_user, get_db, require_project_role
 from app.errors import AppError
 from app.user_messages import (
+    BATCH_DELETE_EMPTY,
+    BATCH_DELETE_LIMIT,
     REQUIREMENT_NOT_IN_PROJECT,
     TEST_CASE_EXPORT_TOO_MANY,
     TEST_CASE_NOT_FOUND,
@@ -14,7 +16,7 @@ from app.models.functional.requirement import Requirement
 from app.models.functional.testcase import TestCase, TestCaseStep
 from app.models.ui_automation.ui_automation import UiCase
 from app.models.identity.user import User
-from app.schemas.page import Page
+from app.schemas.page import BatchDeleteOut, BatchDeleteRequest, Page
 from app.schemas.functional.testcase import (
     TestCaseCreate,
     TestCaseOut,
@@ -145,7 +147,7 @@ def list_cases(
     total = filtered.count()
     rows = (
         filtered.options(selectinload(TestCase.steps))
-        .order_by(TestCase.updated_at.desc(), TestCase.id.desc())
+        .order_by(TestCase.id.desc())
         .offset((p - 1) * ps)
         .limit(ps)
         .all()
@@ -194,7 +196,7 @@ def export_cases(
         raise AppError("bad_request", TEST_CASE_EXPORT_TOO_MANY, status_code=400)
     rows = (
         filtered.options(selectinload(TestCase.steps))
-        .order_by(TestCase.updated_at.desc(), TestCase.id.desc())
+        .order_by(TestCase.id.desc())
         .all()
     )
     if format == "xmind":
@@ -272,6 +274,42 @@ def create_case(
     )
     enqueue_reindex(project_id, "case", c.id)
     return _case_to_out(c, linked_ui_case_count=_linked_ui_counts(db, project_id, [c.id]).get(c.id, 0))
+
+
+def _dedupe_batch_delete_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ids:
+        cid = int(raw)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cid)
+    if not out:
+        raise AppError("bad_request", BATCH_DELETE_EMPTY, status_code=400)
+    if len(out) > 100:
+        raise AppError("bad_request", BATCH_DELETE_LIMIT, status_code=400)
+    return out
+
+
+@router.post("/batch-delete", response_model=BatchDeleteOut)
+def batch_delete_cases(
+    project_id: int,
+    body: BatchDeleteRequest,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("admin")),
+) -> BatchDeleteOut:
+    ids = _dedupe_batch_delete_ids(body.ids)
+    rows = (
+        db.query(TestCase)
+        .filter(TestCase.project_id == project_id, TestCase.id.in_(ids))
+        .all()
+    )
+    deleted = len(rows)
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return BatchDeleteOut(deleted=deleted)
 
 
 @router.get("/{case_id}", response_model=TestCaseOut)

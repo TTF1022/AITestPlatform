@@ -88,7 +88,7 @@ def list_devices(
     if search and search.strip():
         s = f"%{search.strip()}%"
         q = q.filter(or_(AppDevice.name.like(s), AppDevice.udid.like(s)))
-    rows = q.order_by(AppDevice.updated_at.desc(), AppDevice.id.desc()).all()
+    rows = q.order_by(AppDevice.id.desc()).all()
     if tag and tag.strip():
         needle = tag.strip().lower()
         rows = [

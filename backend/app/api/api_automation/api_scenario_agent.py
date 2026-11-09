@@ -17,12 +17,14 @@ from app.models.identity.user import User
 from app.schemas.api_automation.api_scenario_agent import (
     ScenarioAgentConfirm,
     ScenarioAgentMessage,
+    ScenarioAgentPreviewStepsOut,
     ScenarioAgentSessionCreate,
     ScenarioAgentSessionOut,
     ScenarioAgentSessionSummary,
 )
 from app.services.api_automation.api_scenario_events import get_event_bus
 from app.services.api_automation.api_scenario_graph import (
+    build_runtime_steps_from_plan,
     get_compiled_graph,
     load_candidate_definitions,
     new_thread_id,
@@ -189,7 +191,7 @@ def list_sessions(
             ApiScenarioAgentSession.project_id == project_id,
             ApiScenarioAgentSession.user_id == user.id,
         )
-        .order_by(ApiScenarioAgentSession.updated_at.desc())
+        .order_by(ApiScenarioAgentSession.id.desc())
         .all()
     )
     return [
@@ -262,6 +264,29 @@ def get_session(
     user: User = Depends(get_current_user),
 ) -> ScenarioAgentSessionOut:
     return _session_out(_require_session(db, project_id, session_id, user_id=user.id))
+
+
+@router.get(
+    "/sessions/{session_id}/preview-steps",
+    response_model=ScenarioAgentPreviewStepsOut,
+)
+def preview_steps(
+    project_id: int,
+    session_id: int,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("viewer")),
+    user: User = Depends(get_current_user),
+) -> ScenarioAgentPreviewStepsOut:
+    """Materialize plan steps for detail preview without writing a suite."""
+    row = _require_session(db, project_id, session_id, user_id=user.id)
+    plan = row.plan_json if isinstance(row.plan_json, dict) else None
+    if not plan or not isinstance(plan.get("steps"), list) or not plan["steps"]:
+        raise AppError("bad_request", "当前会话暂无可用计划", status_code=400)
+    try:
+        steps = build_runtime_steps_from_plan(plan, project_id=project_id, db=db)
+    except ValueError as e:
+        raise AppError("bad_request", str(e), status_code=400) from e
+    return ScenarioAgentPreviewStepsOut(steps=steps)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

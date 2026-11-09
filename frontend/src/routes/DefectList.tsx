@@ -337,7 +337,7 @@ export default function DefectList() {
       width: 70,
       render: (_, row) => row.attachments?.length ?? 0,
     },
-    { title: '更新时间', dataIndex: 'updated_at', ellipsis: true, render: (v: string) => formatBeijing(v) },
+    { title: '创建时间', dataIndex: 'created_at', ellipsis: true, render: (v: string) => formatBeijing(v) },
     {
       title: '操作',
       width: 160,
