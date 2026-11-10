@@ -724,7 +724,25 @@ def execute_ui_script(
     status = "passed"
     error_message = ""
     page_box: dict[str, Any] = {"page": None}
+    failure_context: dict[str, str] = {"failure_snapshot": "", "failure_url": ""}
     step_rows: list[dict[str, Any]] = []
+
+    def _capture_failure_context(page: Any) -> None:
+        if page is None:
+            return
+        try:
+            failure_context["failure_url"] = str(getattr(page, "url", "") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            body = page.locator("body")
+            try:
+                text = body.aria_snapshot()
+            except Exception:  # noqa: BLE001
+                text = body.inner_text()
+            failure_context["failure_snapshot"] = str(text or "")[:8000]
+        except Exception:  # noqa: BLE001
+            pass
 
     def _invoke(raw_page: Any) -> None:
         page_box["page"] = raw_page
@@ -791,13 +809,16 @@ def execute_ui_script(
                         if save_storage_state_path:
                             context.storage_state(path=save_storage_state_path)
                     except Exception:
+                        _capture_failure_context(page)
                         raise
                 finally:
                     browser.close()
     except AssertionError as ex:
+        _capture_failure_context(page_box.get("page"))
         status = "failed"
         error_message = str(ex)
     except Exception as ex:  # noqa: BLE001
+        _capture_failure_context(page_box.get("page"))
         status = "error"
         error_message = str(ex)
 
@@ -821,6 +842,7 @@ def execute_ui_script(
                 "screenshot_key": shot,
                 "detail_json": {},
                 "retry_count": 0,
+                **failure_context,
             }
             step_rows.append(row)
             if on_step is not None:
@@ -840,6 +862,7 @@ def execute_ui_script(
         "screenshot_key": screenshot_key,
         "detail_json": {},
         "retry_count": 0,
+        **failure_context,
     }
     if on_step is not None:
         on_step(row)

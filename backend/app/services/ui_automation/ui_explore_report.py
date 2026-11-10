@@ -437,9 +437,10 @@ def build_explore_report(
     steps: list[dict[str, Any]] | None,
     script: str = "",
     engine: str = "",
+    synthesize_matrix: bool = True,
 ) -> dict[str, Any]:
     """Build the explore handoff report (matrix + per-step driver)."""
-    plan = ensure_plan_matrix(plan)
+    plan = ensure_plan_matrix(plan, synthesize_if_empty=synthesize_matrix)
     matrix = plan.get("matrix") if isinstance(plan.get("matrix"), list) else []
     annotated = annotate_steps(steps, matrix=matrix)
     midscene_items = [
@@ -630,7 +631,15 @@ def _fill_field_key(item: dict[str, Any]) -> str:
     if _PASS_FIELD.search(blob):
         return "password"
     return (
-        f"fill:{_str(item.get('placeholder')) or _str(item.get('name')) or _str(item.get('locate')) or _str(item.get('selector')) or 'field'}"
+        "fill:"
+        + (
+            _str(item.get("placeholder"))
+            or _str(item.get("name"))
+            or _str(item.get("locate"))
+            or _str(item.get("selector"))
+            or _str(item.get("cli_locator"))
+            or "field"
+        )
     )
 
 
@@ -966,22 +975,6 @@ def _merge_login_prefix(login_steps: list[dict[str, Any]], case_steps: list[dict
     return list(login_steps) + rest
 
 
-def _split_even(items: list[dict[str, Any]], n: int) -> list[list[dict[str, Any]]]:
-    if n <= 0:
-        return []
-    if not items:
-        return [[] for _ in range(n)]
-    if n == 1:
-        return [list(items)]
-    size = max(1, len(items) // n)
-    chunks: list[list[dict[str, Any]]] = []
-    for i in range(n):
-        start = i * size
-        end = len(items) if i == n - 1 else min(len(items), (i + 1) * size)
-        chunks.append(items[start:end])
-    return chunks
-
-
 def _path_first_segment(path: str) -> str:
     """First non-empty path segment for business-area cuts (empty for auth paths)."""
     raw = _str(path).split("?")[0].split("#")[0]
@@ -1120,6 +1113,17 @@ def _trace_summary_for_derive(collapsed: list[dict[str, Any]]) -> list[dict[str,
                 row[key] = val
         if item.get("captcha") or item.get("explore_captcha_read"):
             row["captcha"] = True
+        observe = item.get("observe")
+        if isinstance(observe, dict):
+            row["observe"] = {
+                "url_after": _str(observe.get("url_after"))[:500],
+                "new_text": [
+                    _str(text)[:240]
+                    for text in (observe.get("new_text") or [])[:15]
+                    if _str(text)
+                ],
+                "dialog_open": bool(observe.get("dialog_open")),
+            }
         out.append(row)
     return out[:80]
 
@@ -1369,6 +1373,370 @@ def warn_if_login_stuck(
     )
 
 
+def matrix_rows_from_testcases(
+    cases: list[dict[str, Any]] | None,
+    *,
+    default_start: str = "/",
+) -> list[dict[str, Any]]:
+    """Preset matrix: one row per selected functional case (no正反扩展)."""
+    rows: list[dict[str, Any]] = []
+    start0 = default_start or "/"
+    for idx, raw in enumerate(cases or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        title = _str(raw.get("title") or raw.get("name"))
+        if not title:
+            continue
+        tc_id = raw.get("id") or raw.get("testcase_id")
+        steps_in = raw.get("steps") if isinstance(raw.get("steps"), list) else []
+        expected = _str(raw.get("overall_expected") or raw.get("expected"))
+        data = _str(raw.get("test_data") or raw.get("data"))
+        pre = _str(raw.get("precondition") or raw.get("preconditions"))
+        prose_steps: list[Any] = []
+        for s in steps_in:
+            if isinstance(s, dict):
+                action = _str(s.get("action"))
+                exp = _str(s.get("expected"))
+                if action:
+                    prose_steps.append(action if not exp or exp in ("—", "-") else f"{action}；期望：{exp}")
+            elif isinstance(s, str) and s.strip():
+                prose_steps.append(s.strip())
+        row = normalize_matrix_row(
+            {
+                "id": f"TC-{idx:02d}",
+                "name": title[:80],
+                "start_url": start0,
+                "preconditions": pre,
+                "steps": prose_steps,
+                "data": data,
+                "expected": expected,
+                "manual_case_id": int(tc_id) if tc_id is not None else None,
+            },
+            index=idx,
+            default_start=start0,
+        )
+        if row:
+            if tc_id is not None:
+                try:
+                    row["manual_case_id"] = int(tc_id)
+                except (TypeError, ValueError):
+                    pass
+            rows.append(row)
+    return rows
+
+
+def _fill_fields_from_trace(collapsed: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Unique fill targets seen in explore (for per-field validation design)."""
+    fields: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in collapsed:
+        kind = _trace_action_kind(item)
+        if kind not in ("fill", "fill_captcha", "ai_input"):
+            continue
+        cli_locator = _str(item.get("cli_locator"))
+        name = _str(
+            item.get("name")
+            or item.get("placeholder")
+            or item.get("locate")
+            or item.get("prompt")
+        )
+        if not name and cli_locator:
+            name_match = _LOCATOR_NAME.search(cli_locator)
+            if name_match:
+                name = next((g for g in name_match.groups() if g), "")
+            if not name:
+                direct = re.search(
+                    r"""getBy(?:Label|Placeholder)\(\s*['"]([^'"]+)['"]""",
+                    cli_locator,
+                    re.I,
+                )
+                if direct:
+                    name = direct.group(1)
+        if not name or name in seen:
+            continue
+        if re.fullmatch(r"(?:f\d+)?e\d+", name, re.I):
+            continue
+        seen.add(name)
+        fields.append(
+            {
+                "name": name[:40],
+                "role": _str(item.get("role") or "textbox"),
+                "sample_value": _str(item.get("value"))[:40],
+                "cli_locator": cli_locator,
+                "selector": _str(item.get("selector")),
+            }
+        )
+    return fields[:20]
+
+
+_CRUD_DESIGN_ACTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("新增", ("新增", "新建", "创建", "添加")),
+    ("查询", ("查询", "搜索", "筛选", "检索")),
+    ("编辑", ("编辑", "修改", "更新")),
+    ("删除", ("删除", "移除")),
+)
+
+
+def _test_design_actions(
+    *,
+    prompt: str,
+    goal: str,
+    checklist: list[str] | None,
+) -> list[str]:
+    """Business actions explicitly requested by free-text goal/checklist."""
+    blob = " ".join([prompt or "", goal or "", *(str(x) for x in (checklist or []))])
+    out: list[str] = []
+    for label, tokens in _CRUD_DESIGN_ACTIONS:
+        if any(token in blob for token in tokens):
+            out.append(label)
+    if re.search(r"\bcrud\b|增删改查", blob, re.I):
+        for label in ("新增", "查询", "编辑", "删除"):
+            if label not in out:
+                out.append(label)
+    return out
+
+
+def count_test_design_fields(trace: list[dict[str, Any]] | None) -> int:
+    """Count unique explored input fields for expansion diagnostics."""
+    return len(_fill_fields_from_trace(_collapse_trace_for_bind(trace)))
+
+
+def expand_cases_from_test_design(
+    *,
+    prompt: str = "",
+    goal: str = "",
+    trace: list[dict[str, Any]] | None,
+    llm: Any = None,
+    start_path: str = "/",
+    checklist: list[str] | None = None,
+    case_name: str | None = None,
+    model: str | None = None,
+) -> list[dict[str, Any]]:
+    """After one explore: expand into test-design cases (happy path + per-field checks)."""
+    collapsed = _collapse_trace_for_bind(trace)
+    if not collapsed:
+        return []
+
+    summary = _trace_summary_for_derive(collapsed)
+    fields = _fill_fields_from_trace(collapsed)
+    design_actions = _test_design_actions(
+        prompt=prompt,
+        goal=goal,
+        checklist=checklist,
+    )
+    steps_all = [_trace_item_to_step(x) for x in collapsed]
+    steps_all = [s for s in steps_all if s]
+    rows: list[dict[str, Any]] = []
+
+    if llm is not None and summary:
+        try:
+            from app.services.ui_automation.ui_ai_explorer import _extract_json
+
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是测试设计专家。根据一次 UI 探索轨迹与已识别输入字段，按用例设计扩展多条可独立执行的用例。"
+                        "只输出 JSON 对象 {\"matrix\": [...]}。"
+                        "每项：id(如 TC-01)、name、expected、"
+                        "step_indexes(array of int，对应 trace 摘要里的 i；主路径用例用)、"
+                        "variant(object 可选：field=字段名, mode=empty|invalid|required, value=覆盖填值)。"
+                        "规则："
+                        "1) 必须有一条主成功路径（happy path），覆盖探索中的关键业务步骤；"
+                        "2) 若意图含新增/创建/查询/编辑/删除/CRUD，禁止只输出一条；"
+                        "   须按用户明确要求的每个业务动作各输出至少一条独立用例；"
+                        "3) fields 非空时，对每个字段至少 1 条校验用例（空值/必填/格式异常等），"
+                        "   校验用例可复用主路径 step_indexes，用 variant 改该字段填值并写清 expected；"
+                        "4) fields 为空时仍须按业务动作拆分，不能退化成一个超长端到端用例；"
+                        "5) 每条用例须可独立理解；索引必须来自输入；不要臆造未出现的控件；"
+                        "6) 登录相关操作归到主路径前缀即可，不要单独拆成「仅登录」以外的空用例。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "user_prompt": (prompt or "")[:800],
+                            "goal": goal or "",
+                            "checklist": list(checklist or [])[:20],
+                            "start_path": start_path or "/",
+                            "fields": fields,
+                            "required_business_actions": design_actions,
+                            "trace": summary,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ]
+            raw = llm.chat_complete(
+                messages, model=model, db=None, cfg=llm, scene="UI 测试设计扩展用例"
+            )
+            data = _extract_json(raw)
+            matrix_raw = []
+            if isinstance(data, dict):
+                matrix_raw = data.get("matrix") or data.get("cases") or []
+            if isinstance(matrix_raw, list):
+                for idx, item in enumerate(matrix_raw, start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    name = _str(item.get("name") or item.get("title"))
+                    if not name:
+                        continue
+                    cid = _str(item.get("id")) or f"TC-{idx:02d}"
+                    indexes = item.get("step_indexes") or item.get("steps") or []
+                    picked: list[dict[str, Any]] = []
+                    if isinstance(indexes, list) and indexes and all(isinstance(x, int) for x in indexes):
+                        for i in indexes:
+                            if 0 <= i < len(collapsed):
+                                step = _trace_item_to_step(collapsed[i])
+                                if step:
+                                    picked.append(dict(step))
+                    elif isinstance(indexes, list):
+                        for part in indexes:
+                            if isinstance(part, int) and 0 <= part < len(collapsed):
+                                step = _trace_item_to_step(collapsed[part])
+                                if step:
+                                    picked.append(dict(step))
+                            elif isinstance(part, dict):
+                                if isinstance(part.get("i"), int) and 0 <= int(part["i"]) < len(collapsed):
+                                    step = _trace_item_to_step(collapsed[int(part["i"])])
+                                    if step:
+                                        picked.append(dict(step))
+                                else:
+                                    step = normalize_matrix_step(part, default_start=start_path or "/")
+                                    if step:
+                                        step["ready"] = True
+                                        picked.append(step)
+                    if not picked and steps_all:
+                        picked = [dict(s) for s in steps_all]
+                    if not picked:
+                        continue
+                    variant = item.get("variant") if isinstance(item.get("variant"), dict) else {}
+                    field = _str(variant.get("field"))
+                    mode = _str(variant.get("mode")).lower()
+                    override = variant.get("value")
+                    if field:
+                        for s in picked:
+                            if _str(s.get("action")) not in ("fill", "ai_input"):
+                                continue
+                            blob = " ".join(
+                                _str(s.get(k))
+                                for k in ("name", "placeholder", "locate", "target", "prompt")
+                            )
+                            if field not in blob and _norm_ws(field) not in _norm_ws(blob):
+                                continue
+                            if mode in ("empty", "required", "blank"):
+                                s["value"] = ""
+                            elif override is not None:
+                                s["value"] = _str(override)
+                            elif mode == "invalid":
+                                s["value"] = str(override or "invalid")
+                            break
+                    expected = _str(item.get("expected"))
+                    rows.append(
+                        _finalize_hydrated_row(
+                            {
+                                "id": cid,
+                                "name": name[:80],
+                                "start_url": _str(item.get("start_url") or start_path) or "/",
+                                "expected": expected,
+                                "preconditions": _str(item.get("preconditions")),
+                            },
+                            picked,
+                        )
+                    )
+        except Exception:  # noqa: BLE001
+            rows = []
+
+    # A mega single case is not a valid test-design result for explicit CRUD intent.
+    if rows and _is_mega_single_case(rows, collapsed) and design_actions:
+        rows = []
+
+    # Guarantee a happy path when the LLM failed or returned an unusable mega case.
+    if not rows and steps_all:
+        rows = [
+            _finalize_hydrated_row(
+                {
+                    "id": "TC-01",
+                    "name": (_str(case_name) or _str(goal) or "主成功路径")[:80],
+                    "start_url": start_path or "/",
+                    "expected": "",
+                },
+                [dict(s) for s in steps_all],
+            )
+        ]
+
+    # Guarantee one independent case per explicitly requested CRUD business action.
+    # The explored steps are reused as a grounded skeleton; later locator/code readiness
+    # remains visible per row instead of collapsing back to one synthetic case.
+    if rows and design_actions:
+        for action_index, action_name in enumerate(design_actions, start=1):
+            if any(action_name in _str(r.get("name")) for r in rows):
+                continue
+            base_steps = [
+                dict(s)
+                for s in (rows[0].get("steps") or steps_all)
+                if isinstance(s, dict)
+            ]
+            if not base_steps:
+                continue
+            rows.append(
+                _finalize_hydrated_row(
+                    {
+                        "id": f"TC-B{action_index:02d}",
+                        "name": f"{action_name}流程验证",
+                        "start_url": start_path or "/",
+                        "expected": "",
+                    },
+                    base_steps,
+                )
+            )
+
+    if fields and rows:
+        existing_names = {_str(r.get("name")) for r in rows}
+        for fi, field in enumerate(fields, start=1):
+            fname = field.get("name") or f"字段{fi}"
+            case_name_f = f"{fname}为空校验"
+            if case_name_f in existing_names:
+                continue
+            # Skip if LLM already produced a variant for this field
+            if any(fname in _str(r.get("name")) and ("空" in _str(r.get("name")) or "校验" in _str(r.get("name"))) for r in rows):
+                continue
+            base_steps = [dict(s) for s in (rows[0].get("steps") or steps_all) if isinstance(s, dict)]
+            if not base_steps:
+                continue
+            for s in base_steps:
+                if _str(s.get("action")) not in ("fill", "ai_input"):
+                    continue
+                blob = " ".join(
+                    _str(s.get(k)) for k in ("name", "placeholder", "locate", "target", "prompt")
+                )
+                if fname in blob or _norm_ws(fname) in _norm_ws(blob):
+                    s["value"] = ""
+                    break
+            rows.append(
+                _finalize_hydrated_row(
+                    {
+                        "id": f"TC-F{fi:02d}",
+                        "name": case_name_f[:80],
+                        "start_url": start_path or "/",
+                        "expected": f"{fname}为空时应提示校验或阻止提交",
+                    },
+                    base_steps,
+                )
+            )
+
+    if not rows:
+        rows = _fallback_matrix_from_trace(
+            trace=trace,
+            goal=goal,
+            start_path=start_path or "/",
+            case_name=case_name,
+            checklist=list(checklist or []),
+        )
+    return _apply_login_prefix_to_matrix(rows)
+
+
 def derive_matrix_from_explore(
     *,
     prompt: str = "",
@@ -1544,12 +1912,14 @@ def hydrate_matrix_from_trace(
 
     last_login = max((i for i, it in enumerate(collapsed) if _is_login_click(it)), default=-1)
     if last_login < 0:
-        chunks = _split_even(collapsed, len(rows_in))
+        chunks = [chunk for _, chunk in _split_tail_segments(collapsed)]
         return [
-            _finalize_hydrated_row(raw, _collapsed_to_steps(chunk))
-            if chunk
-            else skeletonize_matrix_row(raw)
-            for raw, chunk in zip(rows_in, chunks)
+            (
+                _finalize_hydrated_row(raw, _collapsed_to_steps(chunks[i]))
+                if i < len(chunks) and chunks[i]
+                else skeletonize_matrix_row(raw)
+            )
+            for i, raw in enumerate(rows_in)
         ]
 
     head = collapsed[: last_login + 1]
@@ -1562,7 +1932,9 @@ def hydrate_matrix_from_trace(
     if not tail:
         out.extend(skeletonize_matrix_row(r) for r in rest)
         return out
-    for i, (raw, chunk) in enumerate(zip(rest, _split_even(tail, len(rest))), start=1):
+    tail_chunks = [chunk for _, chunk in _split_tail_segments(tail)]
+    for i, raw in enumerate(rest, start=1):
+        chunk = tail_chunks[i - 1] if i - 1 < len(tail_chunks) else []
         steps = _collapsed_to_steps(chunk)
         if not steps:
             out.append(skeletonize_matrix_row(raw))

@@ -281,7 +281,7 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
           method: 'POST',
           body: JSON.stringify({
             prompt: prompt.trim(),
-            testcase_id: testCase.id,
+            testcase_ids: [testCase.id],
             env_id: selectedEnv.id,
             browser: selectedEnv.browser || selectedEnv.browsers?.[0] || 'chromium',
             headed,

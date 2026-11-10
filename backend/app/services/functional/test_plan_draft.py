@@ -12,6 +12,7 @@ from app.core.datetime_json import now_beijing
 from app.errors import AppError
 from app.models.functional.requirement import Requirement
 from app.models.functional.test_plan import TestPlan
+from app.models.functional.testcase import TestCase
 from app.models.identity.user import User
 from app.schemas.functional.test_plan import (
     LinkedTestPlanRef,
@@ -48,7 +49,11 @@ _SYSTEM = (
     "你是测试计划助手。根据需求整理一份策略与管理向的测试计划，用来指导后续测试深度和优先级。"
     "只写范围、策略、环境、人力与人天、进度、进出标准、风险、交付物。"
     "不要写用例步骤、预期结果、覆盖矩阵或用例提纲。"
-    "人天不明时填「待确认」。"
+    "必须根据规模参考粗估测试人天，不要仅填「待确认」：人力不明时按1名测试估算，"
+    "缺少数据时按需求复杂度给保守整数并在说明中标注「依据不足，粗估」。"
+    "「人力与人天」用表格列出角色、人数、各模块或阶段人天，并包含合计行。"
+    "「进度与里程碑」按合计人天除以人数估算工作日跨度，用相对周次表示阶段范围，"
+    "例如「第1–2周」，并标注为粗估。"
     "只输出 Markdown，不要 JSON，不要用代码块包裹。"
     f"必须包含这些二级标题：{_HEADINGS}。"
     "策略、人天、里程碑、风险用 Markdown 表格。"
@@ -57,7 +62,11 @@ _SYSTEM = (
 _CHAT_SYSTEM = (
     "你是测试计划助手。用户会给出当前测试计划草稿和修改意见。"
     "按意见修订整份草稿，保留策略与管理向内容，不要写用例步骤、预期结果或覆盖矩阵。"
-    "人天不明时填「待确认」。"
+    "保留可估算的人力、人天合计和工作日里程碑；人力不明时按1名测试估算，"
+    "只有用户明确要求压缩或增加人天时才相应调整。"
+    "缺少依据时给保守整数并标注「依据不足，粗估」，不要仅填「待确认」。"
+    "「人力与人天」须包含角色、人数、各模块或阶段人天及合计行；"
+    "「进度与里程碑」须按合计人天除以人数给出相对周次的工作日跨度。"
     f"必须包含这些二级标题：{_HEADINGS}。"
     "策略、人天、里程碑、风险用 Markdown 表格。"
     '只输出 JSON 对象：{"reply":"一句简短中文说明本次改动","body_md":"完整 Markdown 正文"}。'
@@ -83,7 +92,29 @@ def _analysis_payload(req: Requirement) -> dict | None:
     }
 
 
-def _user_text(title: str, text: str, analysis: dict | None) -> str:
+def _size_context(analysis: dict | None, case_count: int) -> str:
+    features = analysis.get("features") or [] if analysis else []
+    module_count = len(features)
+    feature_count = 0
+    for feature in features:
+        if not isinstance(feature, dict):
+            continue
+        items = feature.get("items")
+        feature_count += len(items) if isinstance(items, list) else 1
+
+    ui = analysis.get("ui") if analysis else None
+    pages = ui.get("pages") or [] if isinstance(ui, dict) else []
+    unclear = analysis.get("unclear") or [] if analysis else []
+    return (
+        "\n\n规模参考（用于粗估人天与进度，非精确排期）：\n"
+        f"- 功能模块 {module_count} 个，功能项 {feature_count} 个，"
+        f"界面页 {len(pages)} 个，待澄清项 {len(unclear)} 个\n"
+        f"- 已关联功能用例 {case_count} 条\n"
+        "- 人力不明时按 1 名测试估算；人天取整数粗估；进度使用工作日。"
+    )
+
+
+def _user_text(title: str, text: str, analysis: dict | None, case_count: int) -> str:
     body = text.strip() or "（正文为空）"
     prompt = f"需求标题：{title}\n\n需求正文：\n{body}"
     if analysis is not None:
@@ -94,11 +125,17 @@ def _user_text(title: str, text: str, analysis: dict | None) -> str:
         )
     else:
         prompt += "\n\n当前没有需求分析。请在「风险与应对」中说明尚未完成需求分析。"
-    return prompt
+    return prompt + _size_context(analysis, case_count)
 
 
-def _user_content(title: str, text: str, analysis: dict | None, images: list[tuple[str, bytes]]) -> str | list[dict]:
-    prompt = _user_text(title, text, analysis)
+def _user_content(
+    title: str,
+    text: str,
+    analysis: dict | None,
+    case_count: int,
+    images: list[tuple[str, bytes]],
+) -> str | list[dict]:
+    prompt = _user_text(title, text, analysis, case_count)
     if not images:
         return prompt
     parts: list[dict] = [{"type": "text", "text": prompt}]
@@ -113,10 +150,16 @@ def _user_content(title: str, text: str, analysis: dict | None, images: list[tup
     return parts
 
 
-def _messages(title: str, text: str, analysis: dict | None, images: list[tuple[str, bytes]]) -> list[dict]:
+def _messages(
+    title: str,
+    text: str,
+    analysis: dict | None,
+    case_count: int,
+    images: list[tuple[str, bytes]],
+) -> list[dict]:
     return [
         {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": _user_content(title, text, analysis, images)},
+        {"role": "user", "content": _user_content(title, text, analysis, case_count, images)},
     ]
 
 
@@ -281,12 +324,13 @@ def plan_to_out(db: Session, row: TestPlan, titles: dict[int, str] | None = None
 
 def generate_test_plan_draft(db: Session, req: Requirement) -> TestPlanDraftOut:
     analysis = _analysis_payload(req)
+    case_count = db.query(TestCase.id).filter(TestCase.requirement_id == req.id).count()
     raw_text, loaded_images = requirement_assets_for_ai(req)
     text = usable_requirement_text(raw_text, max_chars=MAX_PLAN_CHARS)
     images = [] if analysis is not None else loaded_images
     if not text and not images and analysis is None:
         raise AppError("bad_request", REQUIREMENT_PLAN_DRAFT_EMPTY, status_code=400)
-    messages = _messages(req.title, text, analysis, images)
+    messages = _messages(req.title, text, analysis, case_count, images)
     raw = chat_complete(messages, db=db, temperature=0.2, json_mode=False, scene="测试计划草稿")
     try:
         parsed = _parse_markdown(raw)

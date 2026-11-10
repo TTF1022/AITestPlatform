@@ -241,9 +241,18 @@ def test_snapshot_ref_not_emitted_as_page_locator():
         _page_locator_expr,
     )
 
-    for raw in ("e23", "ref=e23", 'page.locator("e23")', "page.locator('e12')"):
+    for raw in (
+        "e23",
+        "ref=e23",
+        'page.locator("e23")',
+        "page.locator('e12')",
+        "f1e23",
+        "ref=f1e23",
+        'page.locator("f1e23")',
+    ):
         assert "locator(" not in (_page_locator_expr(raw) or "")
         assert "e23" not in (_page_locator_expr(raw) or "")
+        assert "f1e23" not in (_page_locator_expr(raw) or "")
 
     click = _click_statement(
         {"action": "click", "role": "button", "name": "登录", "selector": "e23"}
@@ -251,10 +260,21 @@ def test_snapshot_ref_not_emitted_as_page_locator():
     assert "getByRole" in click
     assert 'locator("e23")' not in click
 
+    click_frame = _click_statement(
+        {"action": "click", "role": "button", "name": "新建项目", "selector": "f1e49"}
+    )
+    assert "getByRole" in click_frame
+    assert 'locator("f1e49")' not in click_frame
+
     click_ref_only = _click_statement({"action": "click", "selector": "e23"})
     assert "throw new Error" not in click_ref_only
     assert "aiTap" in click_ref_only
     assert 'locator("e23")' not in click_ref_only
+
+    click_frame_ref_only = _click_statement({"action": "click", "selector": "f1e49"})
+    assert "throw new Error" not in click_frame_ref_only
+    assert "aiTap" in click_frame_ref_only
+    assert 'locator("f1e49")' not in click_frame_ref_only
 
     click_midscene = _click_statement(
         {"action": "click", "driver": "midscene", "locate": "图表放大按钮"}
@@ -287,6 +307,29 @@ def test_snapshot_ref_not_emitted_as_page_locator():
     assert "throw new Error" not in fill_text
     assert "aiInput" in fill_text
 
+    fill_frame_ref_only = _fill_statement(
+        {"action": "fill", "selector": "f1e367", "value": "需求文档"},
+        username="",
+        password="",
+    )
+    fill_frame_text = (
+        fill_frame_ref_only
+        if isinstance(fill_frame_ref_only, str)
+        else "\n".join(fill_frame_ref_only)
+    )
+    assert "throw new Error" not in fill_frame_text
+    assert "aiInput" in fill_frame_text
+    assert 'locator("f1e367")' not in fill_frame_text
+
+
+def test_assert_statements_skip_snapshot_ref_text():
+    lines = _assert_statements({"action": "assert_text", "value": "f1e659"})
+    assert lines == []
+    lines2 = _assert_statements({"action": "assert_visible", "target": "e23"})
+    assert lines2 == []
+    lines3 = _assert_statements({"action": "assert_text", "value": "创建成功"})
+    assert any("getByText" in ln and "创建成功" in ln for ln in lines3)
+
 
 def test_compile_trace_ref_only_falls_back_to_midscene():
     from app.services.ui_automation.ui_cli_explorer import compile_cli_trace_script
@@ -309,6 +352,30 @@ def test_compile_trace_ref_only_falls_back_to_midscene():
     assert "throw new Error" not in code
     assert "aiTap" in code
     assert is_runnable_ui_script(code)
+
+    code_frame = compile_cli_trace_script(
+        [
+            {"kind": "goto", "path": "/", "status": "ok", "driver": "playwright"},
+            {
+                "kind": "click",
+                "status": "ok",
+                "driver": "playwright",
+                "selector": "f1e49",
+                "cli_locator": 'page.locator("f1e49")',
+            },
+            {
+                "kind": "assert_text",
+                "status": "ok",
+                "driver": "playwright",
+                "value": "f1e659",
+            },
+        ],
+        start_path="/",
+    )
+    assert 'locator("f1e49")' not in code_frame
+    assert 'getByText("f1e659")' not in code_frame
+    assert "aiTap" in code_frame
+    assert is_runnable_ui_script(code_frame)
 
     # Explore-tagged midscene with recoverable NL locate → Playwright getByRole
     code2 = compile_cli_trace_script(

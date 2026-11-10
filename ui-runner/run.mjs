@@ -47,6 +47,27 @@ async function captureShot(page) {
   return { screenshotBase64, url }
 }
 
+async function captureFailureContext(page) {
+  let failureSnapshot = ''
+  let failureUrl = ''
+  try {
+    if (page && !page.isClosed()) {
+      failureUrl = page.url() || ''
+      try {
+        failureSnapshot = String(await page.locator('body').ariaSnapshot())
+      } catch {
+        failureSnapshot = String(await page.locator('body').innerText())
+      }
+    }
+  } catch {
+    // Failure context is best-effort.
+  }
+  return {
+    failureSnapshot: failureSnapshot.slice(0, 8000),
+    failureUrl,
+  }
+}
+
 const PAGE_STEP_ACTIONS = new Set([
   'goto',
   'click',
@@ -108,6 +129,7 @@ function wrapLocator(loc, { page, selector, stepIndex }) {
           return result
         } catch (ex) {
           const { screenshotBase64, url } = await captureShot(page)
+          const { failureSnapshot, failureUrl } = await captureFailureContext(page)
           const error = ex && ex.message ? String(ex.message) : String(ex)
           const expectFail = /expect\s*\(|toHaveURL|toBeVisible|toHaveText|toBeHidden/.test(error)
           emitStep({
@@ -119,6 +141,8 @@ function wrapLocator(loc, { page, selector, stepIndex }) {
             durationMs: Date.now() - t0,
             screenshotBase64,
             url,
+            failureSnapshot,
+            failureUrl,
           })
           throw ex
         }
@@ -194,6 +218,7 @@ function instrumentPage(page, stepIndex) {
           return result
         } catch (ex) {
           const { screenshotBase64, url } = await captureShot(target)
+          const { failureSnapshot, failureUrl } = await captureFailureContext(target)
           const error = ex && ex.message ? String(ex.message) : String(ex)
           const expectFail = /expect\s*\(|toHaveURL|toBeVisible|toHaveText|toBeHidden/.test(error)
           emitStep({
@@ -205,6 +230,8 @@ function instrumentPage(page, stepIndex) {
             durationMs: Date.now() - t0,
             screenshotBase64,
             url,
+            failureSnapshot,
+            failureUrl,
           })
           throw ex
         }
@@ -322,12 +349,14 @@ try {
     await context.storageState({ path: saveStorageStatePath })
   }
   const { screenshotBase64, url } = await captureShot(page)
+  const { failureSnapshot, failureUrl } = await captureFailureContext(page)
   emitLog(`脚本执行完成 url=${url || page.url() || ''} steps=${stepIndex.value}`)
   emit({ ok: true, error: '', screenshotBase64, url, stepCount: stepIndex.value })
 } catch (ex) {
   const error = ex && ex.message ? String(ex.message) : String(ex)
   const expectFail = /expect\s*\(|toHaveURL|toBeVisible|toHaveText|toBeHidden/.test(error)
   const { screenshotBase64, url } = await captureShot(page)
+  const { failureSnapshot, failureUrl } = await captureFailureContext(page)
   emitLog(`脚本执行失败: ${error.slice(0, 400)}`)
   emit({
     ok: false,
@@ -335,6 +364,8 @@ try {
     status: expectFail ? 'failed' : 'error',
     screenshotBase64,
     url,
+    failureSnapshot,
+    failureUrl,
   })
   process.exitCode = 1
 } finally {

@@ -790,3 +790,134 @@ def test_run_ui_explore_graph_cancel_raises_manual_stop():
             should_cancel=lambda: True,
         )
     assert plan.get("_explore_finish_reason") == "cancelled"
+
+
+def test_open_dialog_skips_background_click_and_nudges():
+    """Dialog open + click background opener ref → skip_act, no cli.click."""
+    dialog_snap = (
+        '- button "新建项目" [ref=e43] [cursor=pointer]\n'
+        '- dialog "新建项目"\n'
+        '- textbox "项目名称" [ref=e100]\n'
+        '- button "创 建" [ref=e102]'
+    )
+    fake_cli = MagicMock()
+    fake_cli.snapshot.return_value = dialog_snap
+    fake_cli.cdp_endpoint = None
+    logs: list[str] = []
+    decisions = [
+        {"action": "click", "selector": "e43", "reason": "再点新建项目"},
+        {"action": "fill", "selector": "e100", "value": "demo"},
+        {"action": "done"},
+    ]
+
+    def fake_decide(**kwargs):
+        plan = kwargs.get("plan") or {}
+        nudge = str(plan.get("_explore_nudge") or "")
+        # After skip, nudge should mention dialog candidates
+        if decisions and decisions[0].get("action") == "fill":
+            assert "弹窗" in nudge or "e100" in nudge
+        return decisions.pop(0) if decisions else {"action": "done"}
+
+    with patch(
+        "app.services.ui_automation.ui_explore_graph.decide_next_action",
+        side_effect=fake_decide,
+    ):
+        run_ui_explore_graph(
+            base_url="https://example.com",
+            plan={"goal": "新建项目", "start_path": "/"},
+            ctx={},
+            llm_cfg=MagicMock(),
+            max_steps=10,
+            session=fake_cli,
+            on_log=logs.append,
+        )
+    assert not any(
+        call.args and call.args[0] == "e43" for call in fake_cli.click.call_args_list
+    )
+    assert any("跳过背景" in m or "弹窗已开" in m for m in logs)
+    # fill inside dialog should proceed
+    assert fake_cli.fill.called or any("fill" in str(c) for c in fake_cli.method_calls)
+
+
+def test_verified_dialog_fill_submits_instead_of_reopening_background():
+    dialog_snap = (
+        '- button "新建项目" [ref=e43]\n'
+        '- dialog "新建项目"\n'
+        '- textbox "项目名称" [ref=e100]\n'
+        '- button "取 消" [ref=e101]\n'
+        '- button "创 建" [ref=e102]'
+    )
+    fake_cli = MagicMock()
+    fake_cli.snapshot.side_effect = [dialog_snap, dialog_snap, '- heading "项目列表"']
+    fake_cli.read_form_control_value.return_value = "demo-project"
+    fake_cli.cdp_endpoint = None
+    decisions = [
+        {
+            "action": "fill",
+            "selector": "e100",
+            "role": "textbox",
+            "name": "项目名称",
+            "value": "demo-project",
+        },
+        {"action": "click", "selector": "e43", "reason": "重新打开"},
+        {"action": "done"},
+    ]
+
+    with patch(
+        "app.services.ui_automation.ui_explore_graph.decide_next_action",
+        side_effect=lambda **_: decisions.pop(0),
+    ):
+        trace = run_ui_explore_graph(
+            base_url="https://example.com",
+            plan={"goal": "新建项目", "start_path": "/"},
+            ctx={},
+            llm_cfg=MagicMock(),
+            max_steps=8,
+            session=fake_cli,
+        )
+
+    clicked = [call.args[0] for call in fake_cli.click.call_args_list if call.args]
+    assert clicked == ["e102"]
+    fill_row = next(row for row in trace if row.get("kind") == "fill")
+    assert fill_row["observe"]["fill_verified"] is True
+
+
+def test_fill_value_mismatch_is_recorded_as_error():
+    dialog_snap = (
+        '- dialog "新建项目"\n'
+        '- textbox "项目名称" [ref=e100]\n'
+        '- button "创 建" [ref=e102]'
+    )
+    fake_cli = MagicMock()
+    fake_cli.snapshot.return_value = dialog_snap
+    fake_cli.read_form_control_value.return_value = ""
+    fake_cli.cdp_endpoint = None
+    decisions = [
+        {
+            "action": "fill",
+            "selector": "e100",
+            "role": "textbox",
+            "name": "项目名称",
+            "value": "demo-project",
+        },
+        {"action": "done"},
+    ]
+
+    with patch(
+        "app.services.ui_automation.ui_explore_graph.decide_next_action",
+        side_effect=lambda **_: decisions.pop(0),
+    ):
+        trace = run_ui_explore_graph(
+            base_url="https://example.com",
+            plan={"goal": "新建项目", "start_path": "/"},
+            ctx={},
+            llm_cfg=MagicMock(),
+            max_steps=5,
+            session=fake_cli,
+        )
+
+    fill_row = next(row for row in trace if row.get("kind") == "fill")
+    assert fill_row["status"] == "error"
+    assert fill_row["error"] == "fill_value_mismatch"
+    assert fill_row["observe"]["fill_verified"] is False
+    assert not fake_cli.click.called

@@ -59,7 +59,7 @@ REVIEW_DIMENSIONS: tuple[ReviewDimensionDef, ...] = (
     ReviewDimensionDef(
         "traceability",
         "需求追溯",
-        "标题/模块是否与需求或测试点可追溯对齐",
+        "对照 acceptance_refs 检查验收标准是否全部覆盖，标题/模块是否可追溯",
     ),
 )
 

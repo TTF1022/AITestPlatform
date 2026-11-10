@@ -15,7 +15,6 @@ import {
   Input,
   Modal,
   Popover,
-  Segmented,
   Select,
   Space,
   Switch,
@@ -27,7 +26,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { apiJson, apiSse, ApiError, type SseEvent } from '../api/client'
-import { eventScreenshotKey, ExploreShotRail } from '../components/ExploreShotThumb'
+import {
+  eventScreenshotKey,
+  ExploreShotPreviewButton,
+} from '../components/ExploreShotThumb'
+import {
+  TrialRunResult,
+  type TrialStepResult,
+} from '../components/TrialRunResult'
 import ScriptCodeEditor from '../components/ScriptCodeEditor'
 import PageBanner from './PageBanner'
 import {
@@ -52,6 +58,7 @@ type UiEnv = {
   base_url: string
   browsers?: string[]
   browser?: string
+  accounts?: Array<{ name: string; has_storage_state?: boolean }>
 }
 type PageRes<T> = { items: T[]; total: number }
 
@@ -127,6 +134,15 @@ type ScenarioPlan = {
   saved_ui_case_ids?: number[]
   explore_report?: ExploreReport
   engine?: 'midscene' | 'playwright' | string
+  _trial?: {
+    case_id?: string
+    status?: string
+    failure?: Record<string, unknown> | null
+    repair_attempts?: number
+    repair_status?: string | null
+    repair_requested?: boolean
+    step_results?: TrialStepResult[]
+  }
 }
 
 type UiAgentSession = {
@@ -134,10 +150,12 @@ type UiAgentSession = {
   status: string
   prompt: string
   testcase_id: number | null
+  testcase_ids?: number[]
   env_id: number | null
   browser: string
   headed: boolean
   auth_mode?: string | null
+  account_name?: string | null
   messages: Array<{ role: string; content: string }>
   plan: ScenarioPlan | null
   matrix: MatrixRow[]
@@ -159,10 +177,19 @@ type ChatBubble = {
   role: 'user' | 'assistant' | 'system' | 'log'
   content: string
   screenshotKey?: string
+  eventSeq?: number
+  arrivalSeq?: number
 }
 
 const WELCOME =
-  '你好，我是 UI 自动化 Agent。\n\n1. 探索引擎为 playwright+midscene（Playwright CLI 逐步 + Midscene 验证码读图等）\n2. 可选：点下方图标选择功能用例 / UI 环境；桌面图标切换有头/无头\n3. 用自然语言描述要自动化的流程；账号密码请直接写在对话里（例如：账号 demo 密码 secret）\n4. 默认生成一条端到端「场景脚本」；需要多条独立用例时，切换为「用例矩阵」\n5. 左侧可看报告与脚本；确认后才会写入 UI 用例'
+  '你好，我是 UI 自动化 Agent。\n\n1. 探索引擎为 playwright+midscene（Playwright CLI 逐步 + Midscene 验证码读图等）\n2. 可选：点下方图标多选功能用例 / UI 环境；桌面图标切换有头/无头\n3. 选择功能用例后按所选用例各生成一条脚本；仅输入描述则先探索，再按测试设计扩展多条用例\n4. 账号密码可写在对话里（例如：账号 demo 密码 secret）\n5. 左侧可看报告与脚本；确认后才会写入 UI 用例'
+
+/** Align with backend ui_scenario_agent.MANUAL_STOP_MESSAGE */
+const MANUAL_STOP_MESSAGE = '已手动停止探索'
+
+function isManualStop(msg?: string | null): boolean {
+  return (msg || '').startsWith(MANUAL_STOP_MESSAGE)
+}
 
 function errText(ex: unknown): string {
   if (ex instanceof ApiError && typeof ex.body === 'object' && ex.body !== null) {
@@ -179,7 +206,7 @@ function formatEventLine(ev: Record<string, unknown>): string | null {
   if (t === 'plan') return '[plan] 已收到探索计划'
   if (t === 'matrix') {
     const matrix = Array.isArray(ev.matrix) ? ev.matrix : []
-    return `[matrix] 用例矩阵 ${matrix.length} 条`
+    return `[cases] 用例 ${matrix.length} 条`
   }
   if (t === 'explore_report') {
     const report = ev.report as ExploreReport | undefined
@@ -192,6 +219,13 @@ function formatEventLine(ev: Record<string, unknown>): string | null {
   if (t === 'trial_start') {
     return `[trial] 开始试跑 ${String(ev.case_id || '')}${ev.headed ? '（有头）' : '（无头）'}`
   }
+  if (t === 'trial_step') {
+    const status = String(ev.status || '')
+    const action = String(ev.action || 'script')
+    const phase = ev.phase === 'login' ? '前置登录' : '业务步骤'
+    const duration = typeof ev.duration_ms === 'number' ? ` ${ev.duration_ms}ms` : ''
+    return `[trial] ${phase} ${action} ${status}${duration}`
+  }
   if (t === 'trial_done') {
     const st = String(ev.status || '')
     const err = String(ev.error || '')
@@ -203,6 +237,22 @@ function formatEventLine(ev: Record<string, unknown>): string | null {
   if (t === 'done') return `[done] status=${String(ev.status || '')}`
   if (t === 'error') return `[error] ${String(ev.message || '')}`
   return null
+}
+
+function eventDedupeKey(ev: Record<string, unknown>): string {
+  const explicitId = ev.event_id ?? ev.id ?? ev.seq
+  if (explicitId != null && String(explicitId).trim()) {
+    return `event:${String(explicitId)}`
+  }
+  return JSON.stringify([
+    ev.ts ?? '',
+    ev.type ?? '',
+    ev.level ?? '',
+    ev.node ?? '',
+    ev.message ?? '',
+    ev.data ?? null,
+    eventScreenshotKey(ev) ?? '',
+  ])
 }
 
 function statusLabel(s: string): string {
@@ -238,12 +288,13 @@ export default function UiScenarioAgent() {
   const pid = Number(projectId)
   const qc = useQueryClient()
 
-  const [testcaseId, setTestcaseId] = useState<number | undefined>()
+  const [testcaseIds, setTestcaseIds] = useState<number[]>([])
   const [envId, setEnvId] = useState<number | undefined>()
   const [browser, setBrowser] = useState<string | undefined>()
   const [headed, setHeaded] = useState(true)
-  /** follow = env inject; none = login / skip inject */
-  const [authMode, setAuthMode] = useState<'follow' | 'none'>('follow')
+  /** follow = env inject; account = captured storageState; none = login / skip inject */
+  const [authMode, setAuthMode] = useState<'follow' | 'account' | 'none'>('follow')
+  const [accountName, setAccountName] = useState<string | undefined>()
   const [input, setInput] = useState('')
   const [session, setSession] = useState<UiAgentSession | null>(null)
   const [scriptBound, setScriptBound] = useState<{ id: number | null; code: string; text: string }>({
@@ -259,8 +310,6 @@ export default function UiScenarioAgent() {
   const [casePopoverOpen, setCasePopoverOpen] = useState(false)
   const [envPopoverOpen, setEnvPopoverOpen] = useState(false)
   const [caseFilter, setCaseFilter] = useState('')
-  /** scenario = one end-to-end script; cases = independent matrix split */
-  const [scriptLayout, setScriptLayout] = useState<'scenario' | 'cases'>('scenario')
   const engine = 'midscene' as const
   const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
@@ -316,6 +365,19 @@ export default function UiScenarioAgent() {
   const browserOptions = selectedEnv?.browsers?.length
     ? selectedEnv.browsers
     : [selectedEnv?.browser || 'chromium']
+  const storageAccounts = useMemo(
+    () => (selectedEnv?.accounts ?? []).filter((a) => a.has_storage_state),
+    [selectedEnv?.accounts],
+  )
+
+  useEffect(() => {
+    if (authMode !== 'account') return
+    if (storageAccounts.length === 1) {
+      setAccountName(storageAccounts[0].name)
+    } else if (!storageAccounts.some((a) => a.name === accountName)) {
+      setAccountName(undefined)
+    }
+  }, [authMode, accountName, selectedEnv?.id, storageAccounts])
 
   const filteredCases = useMemo(() => {
     const q = caseFilter.trim().toLowerCase()
@@ -332,6 +394,8 @@ export default function UiScenarioAgent() {
   const canChat =
     awaiting || waitingHuman || (session?.status === 'error' && !busy)
   const canEditEnv = canStart || awaiting || (session?.status === 'error' && !busy)
+  /** After stop (error), allow retuning layout / case / headed / auth before re-explore. */
+  const canTuneExplore = canStart || (session?.status === 'error' && !busy)
   const exploring = session?.status === 'running' || waitingHuman
   const restoring = !sessionReady && !session
 
@@ -346,21 +410,19 @@ export default function UiScenarioAgent() {
   const caseScripts: CaseScript[] = useMemo(() => {
     const fromPlan = session?.plan?.case_scripts
     const rows = Array.isArray(fromPlan) ? fromPlan : []
-    if (rows.some((c) => (c.code || '').trim())) return rows
+    // Preserve all designed cases even when some/all scripts are not ready yet.
+    // Only synthesize a single draft when the backend returned no case rows at all.
+    if (rows.length > 0) return rows
     const code = (session?.playwright_code || '').trim()
     if (!code) return rows
-    const existing = rows[0]
     return [
       {
-        id: existing?.id || 'TC-001',
+        id: 'TC-001',
         name:
-          existing?.name ||
-          session?.plan?.case_name ||
-          session?.plan?.goal ||
-          '当前脚本',
+          session?.plan?.case_name || session?.plan?.goal || '探索草稿',
         ready: true,
         code,
-        start_url: existing?.start_url || session?.plan?.start_path,
+        start_url: session?.plan?.start_path,
       },
     ]
   }, [
@@ -384,6 +446,12 @@ export default function UiScenarioAgent() {
     scriptBound.id === (session?.id ?? null) && scriptBound.code === serverScript
       ? scriptBound.text
       : serverScript
+  const trialMeta = session?.plan?._trial
+  const repairAttempts = Number(trialMeta?.repair_attempts || 0)
+  const hasRepairFailure =
+    (session?.dry_run_status === 'failed' || session?.dry_run_status === 'error') &&
+    Boolean(trialMeta?.failure)
+  const canRepairTrial = hasRepairFailure && repairAttempts < 2
 
   useEffect(() => {
     if (!caseScripts.length) {
@@ -414,6 +482,8 @@ export default function UiScenarioAgent() {
     setNotices([])
     setPendingUser(null)
     setInput('')
+    setTestcaseIds([])
+    setCaseFilter('')
     setHistoryLoading(true)
     ;(async () => {
       let list: AgentSessionSummary[] = []
@@ -429,13 +499,15 @@ export default function UiScenarioAgent() {
       setHistoryLoading(false)
       setListLoadGen(gen)
     })()
-    // stopPoll is stable enough for mount/pid switch cleanup
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only re-run when project changes
   }, [pid])
 
   const displayMessages = useMemo(() => {
     const bubbles: ChatBubble[] = [{ id: 'welcome', role: 'assistant', content: WELCOME }]
-    const apiMsgs = session?.messages ?? []
+    const apiMsgs = [...(session?.messages ?? [])]
+    const trailingAssistant =
+      logBubbles.length > 0 && apiMsgs[apiMsgs.length - 1]?.role === 'assistant'
+        ? apiMsgs.pop()
+        : undefined
     apiMsgs.forEach((m, i) => {
       bubbles.push({
         id: `api-${session?.id ?? 0}-${i}`,
@@ -447,6 +519,13 @@ export default function UiScenarioAgent() {
       bubbles.push({ id: 'pending-user', role: 'user', content: pendingUser })
     }
     bubbles.push(...logBubbles)
+    if (trailingAssistant) {
+      bubbles.push({
+        id: `api-${session?.id ?? 0}-final`,
+        role: 'assistant',
+        content: trailingAssistant.content,
+      })
+    }
     bubbles.push(...notices)
     return bubbles
   }, [session, pendingUser, notices, logBubbles])
@@ -488,11 +567,6 @@ export default function UiScenarioAgent() {
     wasExploringRef.current = exploring
   }, [exploring])
 
-  const shotKeys = useMemo(
-    () => logBubbles.map((m) => m.screenshotKey).filter((key): key is string => Boolean(key)),
-    [logBubbles],
-  )
-
   const {
     containerRef: messagesRef,
     onScroll: updateStickToBottom,
@@ -523,29 +597,55 @@ export default function UiScenarioAgent() {
     }
   }, [])
 
-  function appendLog(line: string, key?: string, screenshotKey?: string) {
+  function appendLog(
+    line: string,
+    key?: string,
+    screenshotKey?: string,
+    eventSeq?: number,
+  ) {
     const dedupeKey = key || line
     if (seenLogKeysRef.current.has(dedupeKey)) return
     seenLogKeysRef.current.add(dedupeKey)
     logSeqRef.current += 1
     const id = `log-${logSeqRef.current}`
-    setLogBubbles((prev) => [...prev, { id, role: 'log', content: line, screenshotKey }])
+    const next: ChatBubble = {
+      id,
+      role: 'log',
+      content: line,
+      screenshotKey,
+      eventSeq,
+      arrivalSeq: logSeqRef.current,
+    }
+    setLogBubbles((prev) =>
+      [...prev, next].sort((a, b) => {
+        const aSeq = a.eventSeq
+        const bSeq = b.eventSeq
+        if (aSeq != null && bSeq != null && aSeq !== bSeq) return aSeq - bSeq
+        if (aSeq != null && bSeq == null) return -1
+        if (aSeq == null && bSeq != null) return 1
+        return (a.arrivalSeq ?? 0) - (b.arrivalSeq ?? 0)
+      }),
+    )
   }
 
   function ingestEvents(events: Array<Record<string, unknown>>) {
-    events.forEach((ev, i) => {
+    events.forEach((ev) => {
       const line = formatEventLine(ev)
       if (!line) return
-      const key = `${String(ev.ts || '')}|${String(ev.type || '')}|${String(ev.node || '')}|${String(ev.message || '')}|${i}`
-      appendLog(line, key, eventScreenshotKey(ev))
+      const key = eventDedupeKey(ev)
+      const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : undefined
+      appendLog(line, key, eventScreenshotKey(ev), seq)
     })
   }
 
   function pushNotice(role: Exclude<ChatBubble['role'], 'log'>, content: string) {
-    setNotices((prev) => [
-      ...prev,
-      { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, role, content },
-    ])
+    setNotices((prev) => {
+      if (prev.some((item) => item.role === role && item.content === content)) return prev
+      return [
+        ...prev,
+        { id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, role, content },
+      ]
+    })
   }
 
   function stopPoll() {
@@ -611,8 +711,16 @@ export default function UiScenarioAgent() {
       return
     }
     const userText = prompt.trim() || '请根据所选功能用例生成 UI 脚本'
-    if (!prompt.trim() && testcaseId == null) {
-      message.warning('请描述流程，或选择一个功能用例')
+    if (!prompt.trim() && testcaseIds.length === 0) {
+      message.warning('请描述流程，或选择功能用例')
+      return
+    }
+    if (authMode === 'account' && !accountName) {
+      message.warning(
+        storageAccounts.length
+          ? '请选择本次使用的环境账号'
+          : '当前环境没有已采集 storageState 的账号',
+      )
       return
     }
     setBusy(true)
@@ -628,20 +736,24 @@ export default function UiScenarioAgent() {
           method: 'POST',
           body: JSON.stringify({
             prompt: prompt.trim(),
-            testcase_id: testcaseId ?? null,
+            testcase_ids: testcaseIds,
             env_id: envId ?? selectedEnv?.id ?? null,
             browser: browser || null,
             headed,
             engine,
             max_steps: 25,
-            auth_mode: authMode === 'none' ? 'none' : null,
-            script_layout: testcaseId != null ? 'scenario' : scriptLayout,
+            auth_mode: authMode === 'follow' ? null : authMode,
+            account_name: authMode === 'account' ? accountName : null,
           }),
         },
       )
       setSession(created)
       if (created.env_id != null) setEnvId(created.env_id)
-      if (created.testcase_id != null) setTestcaseId(created.testcase_id)
+      if (Array.isArray(created.testcase_ids) && created.testcase_ids.length) {
+        setTestcaseIds(created.testcase_ids)
+      } else if (created.testcase_id != null) {
+        setTestcaseIds([created.testcase_id])
+      }
       if (created.browser) setBrowser(created.browser)
       ingestEvents(created.events || [])
 
@@ -659,8 +771,10 @@ export default function UiScenarioAgent() {
       setPendingUser(null)
       void refreshSessionList()
       if (refreshed.status === 'error') {
-        message.error(refreshed.error_message || '探索失败')
-        pushNotice('system', refreshed.error_message || '探索失败')
+        if (!isManualStop(refreshed.error_message)) {
+          message.error(refreshed.error_message || '探索失败')
+          pushNotice('system', refreshed.error_message || '探索失败')
+        }
       } else if (refreshed.status === 'awaiting_confirm') {
         pushNotice(
           'assistant',
@@ -701,14 +815,24 @@ export default function UiScenarioAgent() {
     if (!session) return
     const caseId = (opts?.caseId || selectedCaseId || '').trim()
     const wasWaitingHuman = session.status === 'awaiting_human'
+    const fromError = session.status === 'error'
     setBusy(true)
     setPendingUser(content)
     try {
+      const payload: Record<string, unknown> = { content, case_id: caseId }
+      if (fromError) {
+        payload.env_id = envId ?? selectedEnv?.id ?? null
+        payload.browser = browser || null
+        payload.headed = headed
+        payload.auth_mode = authMode === 'follow' ? null : authMode
+        payload.account_name = authMode === 'account' ? accountName : null
+        payload.testcase_ids = testcaseIds
+      }
       const updated = await apiJson<UiAgentSession>(
         `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/messages`,
         {
           method: 'POST',
-          body: JSON.stringify({ content, case_id: caseId }),
+          body: JSON.stringify(payload),
         },
       )
       setSession(updated)
@@ -726,13 +850,13 @@ export default function UiScenarioAgent() {
         const settled = await waitUntilSettled(updated.id)
         setPendingUser(null)
         void refreshSessionList()
-        if (settled.status === 'error') {
+        if (settled.status === 'error' && !isManualStop(settled.error_message)) {
           pushNotice('system', settled.error_message || '重新探索失败')
         }
       } else {
         setPendingUser(null)
         void refreshSessionList()
-        if (updated.status === 'error') {
+        if (updated.status === 'error' && !isManualStop(updated.error_message)) {
           pushNotice('system', updated.error_message || '修改失败')
         }
       }
@@ -822,7 +946,7 @@ export default function UiScenarioAgent() {
       setSession(updated)
       ingestEvents(updated.events || [])
       void refreshSessionList()
-      pushNotice('assistant', updated.error_message || '已手动停止探索，可继续描述后重试。')
+      // Backend already appends the assistant stop message; avoid a duplicate notice.
       message.info('已停止探索')
       // waitUntilSettled will resolve on next poll tick when status is error
     } catch (e) {
@@ -882,11 +1006,40 @@ export default function UiScenarioAgent() {
       const settled = await waitUntilTrialSettled(started.id)
       if (settled.dry_run_status === 'passed') {
         message.success(`试跑 ${caseId || ''} 通过`)
-        pushNotice('assistant', `试跑 ${caseId || '脚本'} 通过。`)
       } else {
         const err = settled.dry_run_error || '试跑失败'
         message.error(err)
-        pushNotice('system', `试跑 ${caseId || '脚本'}：${err}`)
+      }
+    } catch (e) {
+      message.error(errText(e))
+      pushNotice('system', errText(e))
+    } finally {
+      stopPoll()
+      setTrialBusy(false)
+    }
+  }
+
+  async function repairTrial() {
+    if (!session || !trialMeta?.case_id) return
+    setTrialBusy(true)
+    try {
+      const started = await apiJson<UiAgentSession>(
+        `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/trial-repair`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ case_id: trialMeta.case_id }),
+        },
+      )
+      setSession(started)
+      ingestEvents(started.events || [])
+      const settled = await waitUntilTrialSettled(started.id)
+      setScriptBound({ id: null, code: '', text: '' })
+      syncScriptModalFromSession(settled, trialMeta.case_id)
+      if (settled.dry_run_status === 'passed') {
+        message.success(`AI 修复后试跑 ${trialMeta.case_id} 通过`)
+      } else {
+        const err = settled.dry_run_error || 'AI 修复后仍未通过'
+        message.error(err)
       }
     } catch (e) {
       message.error(errText(e))
@@ -953,6 +1106,8 @@ export default function UiScenarioAgent() {
     setNotices([])
     setStopping(false)
     setAuthMode('follow')
+    setTestcaseIds([])
+    setCaseFilter('')
     setSessionReady(true)
     if (Number.isFinite(pid)) {
       writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
@@ -978,12 +1133,20 @@ export default function UiScenarioAgent() {
       )
       setSession(s)
       if (s.env_id != null) setEnvId(s.env_id)
-      if (s.testcase_id != null) setTestcaseId(s.testcase_id)
-      else setTestcaseId(undefined)
+      if (Array.isArray(s.testcase_ids) && s.testcase_ids.length) {
+        setTestcaseIds(s.testcase_ids)
+      } else if (s.testcase_id != null) {
+        setTestcaseIds([s.testcase_id])
+      } else {
+        setTestcaseIds([])
+      }
       if (s.browser) setBrowser(s.browser)
       setHeaded(Boolean(s.headed))
       setTrialHeaded(Boolean(s.headed))
-      setAuthMode(s.auth_mode === 'none' ? 'none' : 'follow')
+      setAuthMode(
+        s.auth_mode === 'none' ? 'none' : s.auth_mode === 'account' ? 'account' : 'follow',
+      )
+      setAccountName(s.account_name || undefined)
       ingestEvents(s.events || [])
       if (!opts?.quiet) {
         if (['confirmed', 'cancelled', 'done'].includes(s.status)) {
@@ -1073,12 +1236,19 @@ export default function UiScenarioAgent() {
           if (cancelled) return
           setSession(s)
           if (s.env_id != null) setEnvId(s.env_id)
-          if (s.testcase_id != null) setTestcaseId(s.testcase_id)
-          else setTestcaseId(undefined)
+          // Auto-restore keeps composer unbound; only explicit history open syncs testcase.
+          setTestcaseIds([])
           if (s.browser) setBrowser(s.browser)
           setHeaded(Boolean(s.headed))
           setTrialHeaded(Boolean(s.headed))
-          setAuthMode(s.auth_mode === 'none' ? 'none' : 'follow')
+          setAuthMode(
+            s.auth_mode === 'none'
+              ? 'none'
+              : s.auth_mode === 'account'
+                ? 'account'
+                : 'follow',
+          )
+          setAccountName(s.account_name || undefined)
           setLogBubbles([])
           logSeqRef.current = 0
           seenLogKeysRef.current = new Set()
@@ -1119,7 +1289,7 @@ export default function UiScenarioAgent() {
   const casePicker = (
     <div className="api-scenario-agent-picker">
       <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-        功能用例（可选）
+        功能用例（可多选）
       </Typography.Text>
       <Input
         size="small"
@@ -1127,39 +1297,42 @@ export default function UiScenarioAgent() {
         placeholder="搜索用例标题"
         value={caseFilter}
         onChange={(e) => setCaseFilter(e.target.value)}
-        disabled={!canStart}
+        disabled={!canTuneExplore}
         style={{ marginBottom: 8 }}
       />
       <div className="api-scenario-agent-picker-list">
         <Space direction="vertical" style={{ width: '100%' }} size={4}>
           <Button
             size="small"
-            type={!testcaseId ? 'primary' : 'default'}
+            type={testcaseIds.length === 0 ? 'primary' : 'default'}
             block
-            disabled={!canStart}
+            disabled={!canTuneExplore}
             onClick={() => {
-              setTestcaseId(undefined)
-              setCasePopoverOpen(false)
+              setTestcaseIds([])
             }}
           >
             不绑定功能用例
           </Button>
-          {filteredCases.map((c) => (
-            <Button
-              key={c.id}
-              size="small"
-              type={testcaseId === c.id ? 'primary' : 'default'}
-              block
-              disabled={!canStart}
-              className="api-scenario-agent-picker-item"
-              onClick={() => {
-                setTestcaseId(testcaseId === c.id ? undefined : c.id)
-                setCasePopoverOpen(false)
-              }}
-            >
-              <span className="api-scenario-agent-picker-item-title">{c.title}</span>
-            </Button>
-          ))}
+          {filteredCases.map((c) => {
+            const selected = testcaseIds.includes(c.id)
+            return (
+              <Button
+                key={c.id}
+                size="small"
+                type={selected ? 'primary' : 'default'}
+                block
+                disabled={!canTuneExplore}
+                className="api-scenario-agent-picker-item"
+                onClick={() => {
+                  setTestcaseIds((prev) =>
+                    prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id],
+                  )
+                }}
+              >
+                <span className="api-scenario-agent-picker-item-title">{c.title}</span>
+              </Button>
+            )
+          })}
           {filteredCases.length === 0 && (
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               无匹配用例
@@ -1215,7 +1388,57 @@ export default function UiScenarioAgent() {
     </div>
   )
 
-  const selectedCaseTitle = (cases.data?.items ?? []).find((c) => c.id === testcaseId)?.title
+  const authPicker = (
+    <div style={{ width: 260 }}>
+      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+        登录态
+      </Typography.Text>
+      <Select
+        value={authMode}
+        onChange={(value: 'follow' | 'account' | 'none') => setAuthMode(value)}
+        style={{ width: '100%', marginBottom: authMode === 'account' ? 8 : 0 }}
+        options={[
+          { value: 'follow', label: '跟随环境 Token 注入' },
+          { value: 'account', label: '指定环境账号 storageState' },
+          { value: 'none', label: '跳过登录态（测试登录）' },
+        ]}
+        getPopupContainer={(node) => node.parentElement ?? document.body}
+      />
+      {authMode === 'account' && (
+        <>
+          <Select
+            value={accountName}
+            placeholder={
+              storageAccounts.length ? '选择已采集登录态的账号' : '没有可用的账号登录态'
+            }
+            onChange={setAccountName}
+            style={{ width: '100%' }}
+            options={storageAccounts.map((account) => ({
+              value: account.name,
+              label: account.name,
+            }))}
+            disabled={!storageAccounts.length}
+            getPopupContainer={(node) => node.parentElement ?? document.body}
+          />
+          {!storageAccounts.length && (
+            <Typography.Text type="danger" style={{ fontSize: 12 }}>
+              请先在 UI 环境中为账号采集 storageState
+            </Typography.Text>
+          )}
+        </>
+      )}
+    </div>
+  )
+
+  const selectedCaseTitles = (cases.data?.items ?? [])
+    .filter((c) => testcaseIds.includes(c.id))
+    .map((c) => c.title)
+  const selectedCaseTitle =
+    selectedCaseTitles.length === 0
+      ? ''
+      : selectedCaseTitles.length === 1
+        ? selectedCaseTitles[0]
+        : `${selectedCaseTitles[0]} 等 ${selectedCaseTitles.length} 条`
 
   return (
     <div className="api-scenario-agent-page">
@@ -1391,6 +1614,19 @@ export default function UiScenarioAgent() {
                   >
                     试跑
                   </Button>
+                {hasRepairFailure && trialMeta?.case_id === scriptModal?.id && (
+                  <Button
+                    key="repair"
+                    type="primary"
+                    loading={trialBusy}
+                    disabled={trialBusy || !canRepairTrial}
+                    onClick={() => void repairTrial()}
+                  >
+                    {canRepairTrial
+                      ? `AI 修复并重跑（${repairAttempts + 1}/2）`
+                      : 'AI 修复已达 2 轮上限'}
+                  </Button>
+                )}
                 </Space>,
                 <Button
                   key="close"
@@ -1490,6 +1726,15 @@ export default function UiScenarioAgent() {
                   )}
                 </div>
               </div>
+              {session && (
+                <TrialRunResult
+                  projectId={pid}
+                  sessionId={session.id}
+                  trial={trialMeta}
+                  status={session.dry_run_status}
+                  caseId={scriptModal?.id}
+                />
+              )}
             </Modal>
           </div>
           <div className="ui-agent-script-foot">
@@ -1531,6 +1776,20 @@ export default function UiScenarioAgent() {
                   >
                     试跑
                   </Button>
+                  {hasRepairFailure &&
+                    trialMeta?.case_id === (selectedCaseId || activeCase?.id) && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={trialBusy}
+                        disabled={trialBusy || !canRepairTrial}
+                        onClick={() => void repairTrial()}
+                      >
+                        {canRepairTrial
+                          ? `AI 修复并重跑（${repairAttempts + 1}/2）`
+                          : 'AI 修复已达 2 轮上限'}
+                      </Button>
+                    )}
                 </>
               )}
               {session?.dry_run_status && (
@@ -1569,6 +1828,15 @@ export default function UiScenarioAgent() {
                 {session.dry_run_error}
               </Typography.Paragraph>
             ) : null}
+            {session && (
+              <TrialRunResult
+                projectId={pid}
+                sessionId={session.id}
+                trial={trialMeta}
+                status={session.dry_run_status}
+                caseId={selectedCaseId || activeCase?.id}
+              />
+            )}
           </div>
         </aside>
 
@@ -1584,7 +1852,10 @@ export default function UiScenarioAgent() {
                 {session?.has_credentials && <Tag>已解析对话账号</Tag>}
                 {(session?.headed || (canStart && headed)) && <Tag color="blue">有头</Tag>}
                 {(session?.auth_mode === 'none' || (canStart && authMode === 'none')) && (
-                  <Tag>不注入</Tag>
+                  <Tag>跳过登录态</Tag>
+                )}
+                {(session?.auth_mode === 'account' || (canStart && authMode === 'account')) && (
+                  <Tag color="blue">账号登录态：{session?.account_name || accountName || '未选择'}</Tag>
                 )}
                 {session?.dry_run_status === 'passed' && <Tag color="success">试跑通过</Tag>}
                 {session?.dry_run_status === 'running' && <Tag color="processing">试跑中</Tag>}
@@ -1628,23 +1899,39 @@ export default function UiScenarioAgent() {
             {messageChunks.map((chunk) => {
               if (chunk.kind === 'logs') {
                 const n = chunk.messages.length
+                const chunkShotKeys = [
+                  ...new Set(
+                    chunk.messages
+                      .map((m) => m.screenshotKey)
+                      .filter((key): key is string => Boolean(key)),
+                  ),
+                ]
                 return (
                   <div
                     key={chunk.id}
                     className={`api-scenario-agent-log-fold${logsExpanded ? ' is-expanded' : ''}`}
                   >
-                    <button
-                      type="button"
-                      className="api-scenario-agent-log-fold-toggle"
-                      aria-expanded={logsExpanded}
-                      onClick={() => setLogsExpandedOverride(!logsExpanded)}
-                    >
-                      <span className="api-scenario-agent-log-fold-chevron" aria-hidden>
-                        {logsExpanded ? <DownOutlined /> : <RightOutlined />}
-                      </span>
-                      <span className="api-scenario-agent-log-fold-label">探索日志</span>
-                      <span className="api-scenario-agent-log-fold-count">{n}</span>
-                    </button>
+                    <div className="api-scenario-agent-log-fold-header">
+                      <button
+                        type="button"
+                        className="api-scenario-agent-log-fold-toggle"
+                        aria-expanded={logsExpanded}
+                        onClick={() => setLogsExpandedOverride(!logsExpanded)}
+                      >
+                        <span className="api-scenario-agent-log-fold-chevron" aria-hidden>
+                          {logsExpanded ? <DownOutlined /> : <RightOutlined />}
+                        </span>
+                        <span className="api-scenario-agent-log-fold-label">探索日志</span>
+                        <span className="api-scenario-agent-log-fold-count">{n}</span>
+                      </button>
+                      {session && chunkShotKeys.length > 0 && (
+                        <ExploreShotPreviewButton
+                          projectId={pid}
+                          sessionId={session.id}
+                          storageKeys={chunkShotKeys}
+                        />
+                      )}
+                    </div>
                     {logsExpanded ? (
                       <div
                         className="api-scenario-agent-log-fold-body"
@@ -1727,28 +2014,6 @@ export default function UiScenarioAgent() {
             />
             <div className="api-scenario-agent-composer-bar">
               <div className="api-scenario-agent-composer-tools">
-                <Tooltip
-                  title={
-                    testcaseId
-                      ? '已绑定功能用例，固定为一条场景脚本'
-                      : scriptLayout === 'scenario'
-                        ? '端到端一条连续脚本（默认）'
-                        : '探索后拆成多条可独立执行的用例'
-                  }
-                >
-                  <Segmented
-                    size="small"
-                    className="api-scenario-agent-layout-seg"
-                    disabled={!canStart || testcaseId != null}
-                    value={testcaseId != null ? 'scenario' : scriptLayout}
-                    onChange={(v) => setScriptLayout(v as 'scenario' | 'cases')}
-                    options={[
-                      { label: '场景', value: 'scenario' },
-                      { label: '矩阵', value: 'cases' },
-                    ]}
-                  />
-                </Tooltip>
-                <span className="api-scenario-agent-composer-sep" aria-hidden />
                 <div className="api-scenario-agent-composer-icons">
                   <Popover
                     content={casePicker}
@@ -1756,24 +2021,34 @@ export default function UiScenarioAgent() {
                     open={casePopoverOpen}
                     onOpenChange={setCasePopoverOpen}
                     placement="topRight"
-                    autoAdjustOverflow={{ adjustX: true, adjustY: false }}
+                    autoAdjustOverflow={{ adjustX: 1, adjustY: 0 }}
                     getPopupContainer={() => document.body}
                     overlayClassName="api-scenario-agent-popover"
                   >
                     <Tooltip
-                      title={testcaseId ? `已选功能用例 #${testcaseId}` : '功能用例（可选）'}
+                      title={
+                        testcaseIds.length
+                          ? `已选 ${testcaseIds.length} 条功能用例`
+                          : '功能用例（可多选）'
+                      }
                       open={casePopoverOpen ? false : undefined}
                     >
-                      <Badge count={testcaseId ? 1 : 0} size="small" offset={[-2, 2]} showZero={false}>
+                      <Badge
+                        count={testcaseIds.length}
+                        size="small"
+                        offset={[-2, 2]}
+                        showZero={false}
+                      >
                         <Button
                           type="text"
                           size="small"
                           className={
-                            testcaseId
+                            testcaseIds.length
                               ? 'api-scenario-agent-tool-btn is-active'
                               : 'api-scenario-agent-tool-btn'
                           }
                           icon={<FileTextOutlined />}
+                          disabled={!canTuneExplore}
                         />
                       </Badge>
                     </Tooltip>
@@ -1785,7 +2060,7 @@ export default function UiScenarioAgent() {
                     open={envPopoverOpen}
                     onOpenChange={setEnvPopoverOpen}
                     placement="topRight"
-                    autoAdjustOverflow={{ adjustX: true, adjustY: false }}
+                    autoAdjustOverflow={{ adjustX: 1, adjustY: 0 }}
                     getPopupContainer={() => document.body}
                     overlayClassName="api-scenario-agent-popover"
                   >
@@ -1802,6 +2077,7 @@ export default function UiScenarioAgent() {
                             : 'api-scenario-agent-tool-btn'
                         }
                         icon={<CloudServerOutlined />}
+                        disabled={!canEditEnv}
                       />
                     </Tooltip>
                   </Popover>
@@ -1816,33 +2092,39 @@ export default function UiScenarioAgent() {
                           : 'api-scenario-agent-tool-btn'
                       }
                       icon={<DesktopOutlined />}
-                      disabled={!canStart}
+                      disabled={!canTuneExplore}
                       onClick={() => setHeaded((v) => !v)}
                     />
                   </Tooltip>
 
-                  <Tooltip
-                    title={
-                      authMode === 'none'
-                        ? '不注入（登录用例，跳过环境 localStorage/请求头）'
-                        : '跟随环境注入；登录用例请切为不注入'
-                    }
+                  <Popover
+                    content={authPicker}
+                    trigger="click"
+                    placement="topRight"
+                    getPopupContainer={() => document.body}
                   >
-                    <Button
-                      type="text"
-                      size="small"
-                      className={
+                    <Tooltip
+                      title={
                         authMode === 'none'
-                          ? 'api-scenario-agent-tool-btn is-active'
-                          : 'api-scenario-agent-tool-btn'
+                          ? '跳过登录态'
+                          : authMode === 'account'
+                            ? `账号登录态：${accountName || '未选择'}`
+                            : '跟随环境 Token 注入'
                       }
-                      icon={<KeyOutlined />}
-                      disabled={!canStart}
-                      onClick={() =>
-                        setAuthMode((v) => (v === 'none' ? 'follow' : 'none'))
-                      }
-                    />
-                  </Tooltip>
+                    >
+                      <Button
+                        type="text"
+                        size="small"
+                        className={
+                          authMode !== 'follow'
+                            ? 'api-scenario-agent-tool-btn is-active'
+                            : 'api-scenario-agent-tool-btn'
+                        }
+                        icon={<KeyOutlined />}
+                        disabled={!canTuneExplore}
+                      />
+                    </Tooltip>
+                  </Popover>
                 </div>
               </div>
 
@@ -1900,13 +2182,6 @@ export default function UiScenarioAgent() {
             </div>
           </div>
         </section>
-        {!chatCollapsed && session && shotKeys.length > 0 && (
-          <ExploreShotRail
-            projectId={pid}
-            sessionId={session.id}
-            storageKeys={shotKeys}
-          />
-        )}
       </div>
     </div>
   )

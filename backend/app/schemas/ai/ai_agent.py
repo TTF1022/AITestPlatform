@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.ai.ai_gen import GeneratedCase
 from app.services.ai.case_review_dims import REVIEW_DIM_KEYS
@@ -13,13 +13,24 @@ class RequirementAnalysisOut(BaseModel):
 
 class TestPointOut(BaseModel):
     id: str
+    module: str = ""
     title: str
     category: str = ""
     priority_hint: str | None = None
+    acceptance_refs: list[str] = Field(default_factory=list)
 
 
 class TestPointsResponse(BaseModel):
     test_points: list[TestPointOut] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_modules(self) -> "TestPointsResponse":
+        missing = [point.id for point in self.test_points if not point.module.strip()]
+        if missing:
+            raise ValueError(
+                f"test points missing non-empty module: {', '.join(missing)}"
+            )
+        return self
 
 
 class CaseReviewIssue(BaseModel):

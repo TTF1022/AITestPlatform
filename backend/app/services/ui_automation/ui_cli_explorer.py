@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from app.services.ai.effective_ai_settings import LlmRuntime
 from app.services.ui_automation.playwright_cli_session import (
+    SNAPSHOT_REF_TOKEN,
     PlaywrightCliSession,
     is_element_ref,
     is_snapshot_ref_locator,
@@ -56,12 +57,12 @@ _PROBLEM_HINT = re.compile(
     re.I,
 )
 _SNAP_TEXTBOX_REF = re.compile(
-    r"(?:textbox|input)[^\n\[]{0,80}\[ref=(e\d+)\]|"
-    r"\[ref=(e\d+)\][^\n]{0,40}(?:textbox|验证码|captcha|请输入)",
+    rf"(?:textbox|input)[^\n\[]{{0,80}}\[ref=({SNAPSHOT_REF_TOKEN})\]|"
+    rf"\[ref=({SNAPSHOT_REF_TOKEN})\][^\n]{{0,40}}(?:textbox|验证码|captcha|请输入)",
     re.I,
 )
 _SNAP_NAMED = re.compile(
-    r'-\s+(\w+)\s+"([^"]+)"[^\n]*\[ref=(e\d+)\]',
+    rf'-\s+(\w+)\s+"([^"]+)"[^\n]*\[ref=({SNAPSHOT_REF_TOKEN})\]',
     re.I,
 )
 _DIALOG_LINE = re.compile(r'^\s*-\s+dialog\b', re.I)
@@ -144,13 +145,70 @@ def bind_fill_value_from_ctx(decision: dict[str, Any], ctx: dict[str, str] | Non
     return decision
 
 
-def format_snapshot_action_candidates(snapshot: str, *, limit: int = 24) -> str:
-    """Enumerate textboxes/buttons from snapshot for decide nudges (no policy pick)."""
+def snapshot_has_open_dialog(snapshot: str) -> bool:
+    """True when accessibility snapshot contains a dialog/modal marker."""
+    return any(row.get("kind") == "dialog" for row in _snapshot_controls(snapshot))
+
+
+def dialog_scoped_controls(snapshot: str) -> list[dict[str, Any]]:
+    """Controls inside the last open dialog block; empty if no dialog."""
     controls = _snapshot_controls(snapshot)
+    last_dialog = -1
+    for i, row in enumerate(controls):
+        if row.get("kind") == "dialog":
+            last_dialog = i
+    if last_dialog < 0:
+        return []
+    end = len(controls)
+    for j in range(last_dialog + 1, len(controls)):
+        if controls[j].get("kind") == "dialog":
+            end = j
+            break
+    return [c for c in controls[last_dialog + 1 : end] if c.get("kind") == "control"]
+
+
+def ref_in_dialog_scope(snapshot: str, ref: str | None) -> bool:
+    """True if ref is inside the last open dialog (or no dialog / empty ref)."""
+    want = str(ref or "").strip().lower()
+    if want.startswith("ref="):
+        want = want[4:]
+    if not want:
+        return True
+    scoped = dialog_scoped_controls(snapshot)
+    if not scoped:
+        return True
+    return any(str(c.get("ref") or "").lower() == want for c in scoped)
+
+
+def resolve_named_control_ref(snapshot: str, *, role: str, name: str) -> str:
+    """Resolve a uniquely named live control, allowing refs to change after rerender."""
+    role0 = str(role or "").strip().lower()
+    if role0 == "input":
+        role0 = "textbox"
+    name0 = str(name or "").strip()
+    if not role0 or not name0:
+        return ""
+    matches = [
+        str(c.get("ref") or "")
+        for c in _snapshot_controls(snapshot)
+        if c.get("kind") == "control"
+        and ("textbox" if c.get("role") == "input" else c.get("role")) == role0
+        and str(c.get("name") or "").strip() == name0
+    ]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def format_snapshot_action_candidates(snapshot: str, *, limit: int = 24) -> str:
+    """Enumerate textboxes/buttons from snapshot for decide nudges (no policy pick).
+
+    When a dialog is open, only list controls inside the last dialog block so the
+    LLM does not keep clicking background openers blocked by ant-modal-wrap.
+    """
+    dialog_open = snapshot_has_open_dialog(snapshot)
+    scoped = dialog_scoped_controls(snapshot) if dialog_open else []
+    source = scoped if scoped else [c for c in _snapshot_controls(snapshot) if c.get("kind") == "control"]
     lines: list[str] = []
-    for c in controls:
-        if c.get("kind") != "control":
-            continue
+    for c in source:
         role = str(c.get("role") or "")
         if role not in ("textbox", "input", "searchbox", "combobox", "button", "link"):
             continue
@@ -169,10 +227,32 @@ def format_snapshot_action_candidates(snapshot: str, *, limit: int = 24) -> str:
             break
     if not lines:
         return ""
-    return (
-        "候选控件（优先用 ref 操作；有建议locator 时可同时写入 role/name，勿编造）:\n"
-        + "\n".join(lines)
+    if dialog_open and scoped:
+        header = (
+            "弹窗已打开，仅操作下列弹窗内控件；禁止再点背景「打开弹窗」按钮"
+            "（会被遮罩拦截）。优先用 ref；有建议locator 时可同时写入 role/name：\n"
+        )
+    else:
+        header = "候选控件（优先用 ref 操作；有建议locator 时可同时写入 role/name，勿编造）:\n"
+    return header + "\n".join(lines)
+
+
+def modal_intercept_nudge(snapshot: str, *, error: str = "") -> str:
+    """Nudge after pointer-intercept / ant-modal failures."""
+    err = (error or "").strip()
+    prefix = (
+        f"上一步操作失败（{err[:120]}）。"
+        if err
+        else "弹窗遮罩挡住了背景控件。"
     )
+    cand = format_snapshot_action_candidates(snapshot)
+    body = (
+        f"{prefix}"
+        "遮罩已挡背景，禁止再点打开弹窗的原按钮；请 fill 弹窗内输入框或 click 弹窗内确认/创建。"
+    )
+    if cand:
+        return f"{body}\n{cand}"
+    return body
 
 
 def _clear_then_fill(cli: PlaywrightCliSession, target: str, text: str) -> None:
@@ -600,7 +680,7 @@ def _find_captcha_refresh_target(cli: PlaywrightCliSession, snapshot: str = "") 
             continue
         if "button" not in line.lower() and "link" not in line.lower() and "[ref=" not in line:
             continue
-        m = re.search(r"\[ref=(e\d+)\]", line, re.I)
+        m = re.search(rf"\[ref=({SNAPSHOT_REF_TOKEN})\]", line, re.I)
         if m:
             return m.group(1).lower()
     return None
@@ -685,7 +765,7 @@ def _find_captcha_fill_target(cli: PlaywrightCliSession) -> str:
         # Prefer textbox/input lines over buttons/images
         if "button" in line.lower() and "textbox" not in line.lower() and "input" not in line.lower():
             continue
-        m = re.search(r"\[ref=(e\d+)\]", line, re.I)
+        m = re.search(rf"\[ref=({SNAPSHOT_REF_TOKEN})\]", line, re.I)
         if m:
             return m.group(1).lower()
     for m in _SNAP_TEXTBOX_REF.finditer(snap or ""):
@@ -711,7 +791,7 @@ _SNAP_REF_LINE = re.compile(
     r"^\s*-\s+(\w+)\b(.*)$",
     re.I,
 )
-_SNAP_REF_TOKEN = re.compile(r"\[ref=(e\d+)\]", re.I)
+_SNAP_REF_TOKEN = re.compile(rf"\[ref=({SNAPSHOT_REF_TOKEN})\]", re.I)
 _SNAP_QUOTED_NAME = re.compile(r"\"([^\"]+)\"")
 _SNAP_AFTER_COLON = re.compile(r":\s*(.+)$")
 _SNAP_CHILD_TEXT = re.compile(r'^\s+-\s+text:\s+"?([^"\n]+)"?\s*$', re.I)

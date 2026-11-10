@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     llm_model: str = "qwen-vl-plus"
     # Comma-separated model ids allowed for POST /ai/generate-testcases (empty = only llm_model)
     llm_allowed_models: str = ""
+    # Explore codegen subagents: generate → headless verify → bounded repair.
+    ui_codegen_verify: bool = True
+    ui_codegen_max_repair: int = 2
     # Midscene（Node @midscene/web）。未在系统 AI 配置启用档案时回退这些值。
     midscene_model_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     midscene_model_api_key: str = ""

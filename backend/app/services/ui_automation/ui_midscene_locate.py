@@ -5,27 +5,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_MAX_HINT_LEN = 40
+from app.services.ui_automation.playwright_cli_session import SNAPSHOT_REF_TOKEN
 
-# Prefer longer / more specific labels first when scanning reason text.
-_BUTTON_TOKENS = (
-    "新建需求",
-    "进入项目",
-    "新建项目",
-    "确 定",
-    "确定",
-    "创 建",
-    "创建",
-    "登录",
-    "保存",
-    "提交",
-    "删除",
-    "编辑",
-    "取消",
-    "查询",
-    "搜索",
-    "返回",
-)
+_MAX_HINT_LEN = 40
+_SNAPSHOT_REF_HINT = re.compile(rf"(?:ref=)?{SNAPSHOT_REF_TOKEN}$", re.I)
+
+# Generic Ant Design spaced labels only (not product-specific control names).
+_ANT_SPACED = frozenset({"确 定", "创 建"})
 
 _DEFAULT_HINTS = frozenset({"目标按钮", "目标输入框", "按钮", "输入框"})
 
@@ -57,8 +43,8 @@ def _is_bad_hint(text: str) -> bool:
         return True
     if _LEADING_QUOTE.match(s) or any(ch in s for ch in "「」『』\"“”‘’"):
         return True
-    # snapshot refs
-    if re.fullmatch(r"(?:ref=)?e\d+", s, re.I):
+    # snapshot refs (e12 / f1e367)
+    if _SNAPSHOT_REF_HINT.fullmatch(s):
         return True
     # Truncated 1-char scraps (e.g. 确 from 「确 定」)
     if len(s) == 1 and s in _SCRAP_CHARS:
@@ -114,26 +100,8 @@ def is_named_control_hint(hint: str, *, action: str = "click") -> bool:
         return False
     if _REASON_LIKE.search(s) and len(s) > 16:
         return False
-    act = (action or "click").strip().lower()
-    if act in ("click", "tap", "ai_tap"):
-        if s in _BUTTON_TOKENS:
-            return True
-        # Short visible labels (project card title, menu item, …)
-        return 1 < len(s) <= 24
+    # Short visible labels from explore (menu item, button name, …) — no product allowlist.
     return 1 < len(s) <= 24
-
-
-def _best_token_in(fragment: str) -> str:
-    """Earliest-matching known button token in fragment (prefer earlier = after 点击)."""
-    text = fragment or ""
-    best = ""
-    best_at = 10**9
-    for token in _BUTTON_TOKENS:
-        at = text.find(token)
-        if at >= 0 and at < best_at:
-            best = token
-            best_at = at
-    return best
 
 
 def _hint_from_reason(reason: str) -> str:
@@ -147,32 +115,20 @@ def _hint_from_reason(reason: str) -> str:
         if _is_bad_hint(q):
             continue
         if "？" in q or "?" in q or len(q) > 16:
-            if q in _BUTTON_TOKENS or len(q) <= 8:
+            if q in _ANT_SPACED or len(q) <= 8:
                 return q
             continue
         return q
-    # "点击X" capture before generic token scan
+    # "点击X" capture — use the captured label itself (no product token table)
     m = _CLICK_BTN.search(text)
     if m:
         cand = (m.group(1) or "").strip()
-        cand = re.sub(r"(按钮|提交|保存)$", "", cand).strip() or cand
+        # Drop trailing verb/noise: 「创建提交新建项目」→「创建」
+        cand = re.sub(r"(?:按钮|提交|保存).*$", "", cand).strip() or cand
         cand = _normalize_ant_label(cand, text)
-        if cand and not _is_bad_hint(cand):
-            token = _best_token_in(cand) or _best_token_in(text[m.start() : m.end() + 8])
-            if token:
-                return token
+        if cand and not _is_bad_hint(cand) and 1 < len(cand) <= 24:
             return cand
-    # Prefer tokens appearing after 点击 / 点
-    click_at = -1
-    for marker in ("点击", "点选", "按下"):
-        idx = text.rfind(marker)
-        if idx > click_at:
-            click_at = idx
-    search_from = text[click_at:] if click_at >= 0 else text
-    token = _best_token_in(search_from)
-    if token:
-        return token
-    return _best_token_in(text)
+    return ""
 
 
 def agent_locate_hint(
@@ -210,7 +166,7 @@ def agent_locate_hint(
     # Last resort: extract from locate/prompt/reason; never ship narrative blobs
     for key in ("locate", "prompt", "name", "reason"):
         raw = str(d.get(key) or "").strip()
-        if not raw or raw.startswith("page.") or re.fullmatch(r"(?:ref=)?e\d+", raw, re.I):
+        if not raw or raw.startswith("page.") or _SNAPSHOT_REF_HINT.fullmatch(raw):
             continue
         extracted = _hint_from_reason(raw)
         if extracted and not _is_bad_hint(extracted):

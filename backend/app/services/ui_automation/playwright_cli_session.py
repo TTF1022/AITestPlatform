@@ -28,9 +28,13 @@ def running_in_container() -> bool:
     except OSError:
         return False
     return "docker" in cgroup or "kubepods" in cgroup or "containerd" in cgroup
-_REF = re.compile(r"^(?:ref=)?(e\d+)$", re.I)
+
+
+# Main-frame e12 and iframe/subtree f1e367 (Playwright accessibility snapshot refs).
+SNAPSHOT_REF_TOKEN = r"(?:f\d+)?e\d+"
+_REF = re.compile(rf"^(?:ref=)?({SNAPSHOT_REF_TOKEN})$", re.I)
 _LOCATOR_REF = re.compile(
-    r"""^(?:page\.)?locator\(\s*['\"](?:ref=)?e\d+['\"]\s*\)$""",
+    rf"""^(?:page\.)?locator\(\s*['\"](?:ref=)?{SNAPSHOT_REF_TOKEN}['\"]\s*\)$""",
     re.I,
 )
 _LOCATOR_LINE = re.compile(
@@ -54,7 +58,7 @@ def is_element_ref(target: str | None) -> bool:
 
 
 def is_snapshot_ref_locator(raw: str | None) -> bool:
-    """True for live snapshot refs like e23 / page.locator("e23") — not stable in saved scripts."""
+    """True for live snapshot refs like e23 / f1e367 / page.locator("e23") — not stable in saved scripts."""
     s = (raw or "").strip().rstrip(";").strip()
     if not s:
         return False
@@ -256,6 +260,60 @@ class PlaywrightCliSession:
     def fill(self, target: str, text: str) -> None:
         t = normalize_ref(target) if is_element_ref(target) else target
         self.run("fill", t, text)
+
+    def read_form_control_value(
+        self,
+        *,
+        role: str = "",
+        name: str = "",
+        placeholder: str = "",
+    ) -> str | None:
+        """Read one grounded form control value through the attached CDP page.
+
+        ``None`` means the control could not be identified uniquely. An empty
+        string is a real observed value and therefore a failed non-empty fill.
+        """
+        page = None
+        if self._context is not None:
+            try:
+                pages = list(self._context.pages)
+                if pages:
+                    page = pages[-1]
+            except Exception:  # noqa: BLE001
+                page = None
+        if page is None:
+            return None
+        locator = None
+        role0 = str(role or "").strip().lower()
+        name0 = str(name or "").strip()
+        placeholder0 = str(placeholder or "").strip()
+        if role0 == "input":
+            role0 = "textbox"
+        try:
+            if role0 and name0:
+                names = [name0]
+                normalized_name = re.sub(r"^[*\s]+", "", name0).strip()
+                if normalized_name and normalized_name != name0:
+                    names.append(normalized_name)
+                for candidate in names:
+                    exact = page.get_by_role(role0, name=candidate, exact=True)
+                    if exact.count() == 1:
+                        locator = exact
+                        break
+                    fuzzy = page.get_by_role(role0, name=candidate)
+                    if fuzzy.count() == 1:
+                        locator = fuzzy
+                        break
+            if locator is None and placeholder0:
+                by_placeholder = page.get_by_placeholder(placeholder0, exact=True)
+                if by_placeholder.count() == 1:
+                    locator = by_placeholder
+            if locator is None:
+                return None
+            return str(locator.input_value())
+        except Exception:  # noqa: BLE001
+            log.debug("read_form_control_value failed", exc_info=True)
+            return None
 
     def press(self, key: str) -> None:
         self.run("press", key)

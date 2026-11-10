@@ -404,6 +404,12 @@ def _node_script_row(
     url = str(result.get("url") or "").strip()
     if url:
         detail["url"] = url
+    failure_snapshot = str(result.get("failureSnapshot") or "")[:8000]
+    failure_url = str(result.get("failureUrl") or url).strip()
+    if failure_snapshot:
+        detail["failure_snapshot"] = failure_snapshot
+    if failure_url:
+        detail["failure_url"] = failure_url
     return {
         "action": "script",
         "status": status,
@@ -413,6 +419,8 @@ def _node_script_row(
         "detail_json": detail or None,
         "duration_ms": duration_ms,
         "retry_count": 0,
+        "failure_snapshot": failure_snapshot,
+        "failure_url": failure_url,
     }
 
 
@@ -421,7 +429,13 @@ def _node_event_to_step(
     *,
     screenshot_saver: Callable[[bytes, str], str] | None,
 ) -> dict[str, Any]:
-    status = str(event.get("status") or "passed").strip() or "passed"
+    raw_status = str(event.get("status") or "").strip().lower()
+    if raw_status == "passed":
+        status = "passed"
+    elif raw_status in ("fail", "failure", "failed"):
+        status = "failed"
+    else:
+        status = "error"
     order = int(event.get("order") or 0)
     ok = status == "passed"
     filename = f"step_{order}.png" if ok else f"fail_{order}.png"
@@ -430,16 +444,31 @@ def _node_event_to_step(
     url = str(event.get("url") or "").strip()
     if url:
         detail["url"] = url
+    failure_snapshot = str(event.get("failureSnapshot") or "")[:8000]
+    failure_url = str(event.get("failureUrl") or url).strip()
+    if failure_snapshot:
+        detail["failure_snapshot"] = failure_snapshot
+    if failure_url:
+        detail["failure_url"] = failure_url
     return {
         "order": order,
         "action": str(event.get("action") or "script"),
         "selector": str(event.get("selector") or ""),
         "status": status,
-        "error_message": str(event.get("error") or ""),
+        "error_message": str(
+            event.get("error")
+            or (
+                f"Node 步骤状态无效: {raw_status or 'missing'}"
+                if status == "error" and raw_status != "error"
+                else ""
+            )
+        ),
         "duration_ms": event.get("durationMs"),
         "screenshot_key": shot,
         "detail_json": detail or None,
         "retry_count": 0,
+        "failure_snapshot": failure_snapshot,
+        "failure_url": failure_url,
     }
 
 
@@ -508,9 +537,9 @@ def execute_node_ui_script(
             "duration_ms": int((time.perf_counter() - t0) * 1000),
             "retry_count": 0,
         }
-        if on_step is not None and not step_rows:
+        if on_step is not None:
             on_step(row)
-        return step_rows or [row]
+        return [*step_rows, row]
     duration_ms = int((time.perf_counter() - t0) * 1000)
     if result.get("ok"):
         if step_rows:

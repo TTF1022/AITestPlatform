@@ -36,6 +36,25 @@ def _project(token: str) -> int:
     return r.json()["id"]
 
 
+def test_parse_cases_reads_optional_draft_index():
+    from app.services.ai.ai_case_common import parse_cases_with_draft_indexes
+
+    raw = (
+        '{"cases":['
+        '{"draft_index":0,"title":"登录校验","steps":[{"order":0,"action":"输入"}]},'
+        '{"draft_index":null,"title":"空密码","steps":[{"order":0,"action":"提交"}]}'
+        "]}"
+    )
+    cases, indexes = parse_cases_with_draft_indexes(raw)
+    assert [case.title for case in cases] == ["登录校验", "空密码"]
+    assert indexes == [0, None]
+
+    missing = '{"cases":[{"title":"登录校验","steps":[{"order":0,"action":"输入"}]}]}'
+    cases_missing, indexes_missing = parse_cases_with_draft_indexes(missing)
+    assert cases_missing[0].title == "登录校验"
+    assert indexes_missing == [None]
+
+
 def test_generate_requires_llm_key(monkeypatch):
     monkeypatch.setattr(settings, "llm_api_key", "")
     _user("ai_a", "a")
@@ -59,6 +78,7 @@ def test_generate_and_confirm(mock_rag, mock_llm, mock_rq, monkeypatch):
     mock_llm.return_value = (
         '{"cases":['
         '{"title":"登录校验","module":"登录","priority":"P1","overall_expected":"无法进入系统",'
+        '"acceptance_refs":["1.2"],'
         '"case_type":"异常","precondition":" 账号已存在 ","test_data":" 账号 demo 密码 wrong ",'
         '"steps":[{"order":0,"action":"输入错误密码"}]},'
         '{"title":"无模块","module":"  ","priority":"P2","overall_expected":"无",'
@@ -108,13 +128,23 @@ def test_generate_and_confirm(mock_rag, mock_llm, mock_rq, monkeypatch):
     assert saved[1]["precondition"] is None
     assert saved[1]["test_data"] is None
     assert len(saved[0]["steps"]) == 1
+    assert saved[0]["steps"][0]["order"] == 1
     assert saved[0]["steps"][0]["expected"] == "—"
+    assert saved[0]["tags_json"] == ["验收:1.2"]
     assert saved[1]["title"] == "无模块"
     assert saved[1]["module"] is None
     assert mock_rq.call_count == 2
     assert mock_llm.call_count >= 1
     assert mock_llm.call_args_list[0].kwargs.get("model") == settings.llm_model
     assert mock_rag.call_count == 0
+
+    duplicate = client.post(
+        f"/api/v1/projects/{pid}/ai/confirm-testcases",
+        headers={"Authorization": f"Bearer {tok}"},
+        json=body,
+    )
+    assert duplicate.status_code == 201
+    assert duplicate.json() == []
 
 
 def test_llm_options():
@@ -243,6 +273,9 @@ def test_generate_stream_sse(mock_rag, mock_stream, monkeypatch):
         body = r.read().decode("utf-8")
 
     assert '"type": "status"' in body
+    assert '"type": "log"' in body
+    assert "未启用知识库检索" in body
+    assert "生成流程完成" in body
     assert "等待中" in body
     assert '"type": "done"' in body
     assert "流式用例" in body
@@ -397,7 +430,8 @@ def test_agent_full_pipeline(mock_rag, mock_llm, mock_stream, monkeypatch):
     mock_rag.return_value = []
     mock_llm.side_effect = [
         '{"is_clear": true, "summary": "登录功能测试", "ambiguities": [], "questions": []}',
-        '{"test_points": [{"id": "TP-01", "title": "正常登录", "category": "功能", "priority_hint": "P1"}]}',
+        '{"test_points": [{"id": "TP-01", "module": "登录与认证", "title": "正常登录", '
+        '"category": "功能", "priority_hint": "P1"}]}',
         '{"summary": "已去冗余", "issues": [], "cases": [{"title": "Agent用例", "overall_expected": "登录成功", "priority": "P1", "steps": [{"order": 0, "action": "输入账号密码"}]}]}',
     ]
 
@@ -436,13 +470,15 @@ def test_agent_resume_after_test_points_confirm(mock_rag, mock_llm, mock_stream,
     monkeypatch.setattr(settings, "llm_api_key", "sk-test")
     mock_rag.return_value = []
     mock_llm.return_value = (
-        '{"summary": "已去冗余", "issues": [], "cases": [{"title": "Agent用例", "overall_expected": "登录成功", "priority": "P1", "steps": [{"order": 0, "action": "输入账号密码"}]}]}'
+        '{"summary": "已去冗余", "issues": [], "cases": [{"title": "Agent用例", '
+        '"test_point_id": "TP-01", "overall_expected": "登录成功", "priority": "P1", '
+        '"steps": [{"order": 0, "action": "输入账号密码"}]}]}'
     )
 
     def fake_stream(*_args, **_kwargs):
         yield (
-            '{"cases":[{"title":"Agent用例","overall_expected":"登录成功","priority":"P1",'
-            '"steps":[{"order":0,"action":"输入账号密码"}]}]}'
+            '{"cases":[{"title":"Agent用例","test_point_id":"TP-01","overall_expected":"登录成功",'
+            '"priority":"P1","steps":[{"order":0,"action":"输入账号密码"}]}]}'
         )
 
     mock_stream.side_effect = fake_stream
@@ -503,8 +539,8 @@ def test_agent_resume_skips_review_when_disabled(mock_rag, mock_llm, mock_stream
 
     def fake_stream(*_args, **_kwargs):
         yield (
-            '{"cases":[{"title":"Agent用例","overall_expected":"登录成功","priority":"P1",'
-            '"steps":[{"order":0,"action":"输入账号密码"}]}]}'
+            '{"cases":[{"title":"Agent用例","test_point_id":"TP-01","overall_expected":"登录成功",'
+            '"priority":"P1","steps":[{"order":0,"action":"输入账号密码"}]}]}'
         )
 
     mock_stream.side_effect = fake_stream
@@ -697,3 +733,160 @@ def test_generate_with_requirement_only_no_messages(mock_rag, mock_llm, _mock_rq
     assert len(body["cases"]) == 1
     assert body["cases"][0]["title"] == "需求用例"
     assert mock_llm.called
+
+
+def _revision_case_json() -> str:
+    return (
+        '{"cases":[{"title":"登录校验","priority":"P0","overall_expected":"无法进入",'
+        '"steps":[{"order":0,"action":"输入错误密码"}]}]}'
+    )
+
+
+def _revision_payload(**extra: object) -> dict:
+    payload = {
+        "messages": [
+            {"role": "user", "content": "生成登录用例"},
+            {"role": "assistant", "content": "已生成 1 条用例：登录校验"},
+            {"role": "user", "content": "按照评审进行修改"},
+        ],
+        "knowledge_library_id": 7,
+        "current_drafts": [
+            {
+                "title": "登录校验",
+                "priority": "P2",
+                "overall_expected": "无法进入",
+                "steps": [{"order": 0, "action": "输入错误密码"}],
+            }
+        ],
+        "enable_case_review": True,
+        "review_dimensions": [{"key": "coverage", "weight": 5}],
+        "last_review": {
+            "summary": "覆盖不足",
+            "issues": [
+                {
+                    "case_title": "登录校验",
+                    "issue_type": "coverage",
+                    "detail": "缺空密码",
+                }
+            ],
+            "dimension_scores": {"coverage": 2},
+        },
+        "cached_rag": {
+            "requirement_id": None,
+            "knowledge_library_id": 7,
+            "context": "已缓存的检索片段",
+        },
+    }
+    payload.update(extra)
+    return payload
+
+
+@patch("app.api.ai.ai_generate.upload_document_ids_for_library", return_value=[])
+@patch("app.api.ai.ai_generate.llm.chat_complete_stream")
+@patch("app.api.ai.ai_generate.llm.chat_complete")
+@patch("app.api.ai.ai_generate.rag_search_hits")
+def test_revision_reuses_cached_rag_and_skips_review(
+    mock_rag, mock_llm, mock_stream, _mock_uploads, monkeypatch
+):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+
+    def fake_stream(*_args, **_kwargs):
+        yield _revision_case_json()
+
+    mock_stream.side_effect = fake_stream
+    _user("ai_rev_hit", "r")
+    tok = _login("ai_rev_hit", "r")
+    pid = _project(tok)
+    client = TestClient(app)
+
+    with client.stream(
+        "POST",
+        f"/api/v1/projects/{pid}/ai/generate-testcases/stream",
+        headers={"Authorization": f"Bearer {tok}"},
+        json=_revision_payload(),
+    ) as response:
+        body = response.read().decode("utf-8")
+
+    assert '"type": "done"' in body
+    assert "复用上一轮检索结果" in body
+    assert "修改轮已跳过自动评审" in body
+    assert '"type": "review"' not in body
+    mock_rag.assert_not_called()
+    mock_llm.assert_not_called()
+    messages = mock_stream.call_args.args[0]
+    joined = "\n".join(message["content"] for message in messages)
+    assert "已缓存的检索片段" in joined
+    assert "上一轮评审问题" in joined
+    assert "登录校验" in joined
+    assert "缺空密码" in joined
+    assert "draft_index" in joined
+    assert '"draft_indexes": [null]' in body
+
+
+@patch("app.api.ai.ai_generate.upload_document_ids_for_library", return_value=[])
+@patch("app.api.ai.ai_generate.llm.chat_complete_stream")
+@patch("app.api.ai.ai_generate.rag_search_hits")
+def test_revision_retrieves_again_when_library_changes(
+    mock_rag, mock_stream, _mock_uploads, monkeypatch
+):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    mock_rag.return_value = [
+        type("Hit", (), {"text": "新知识库片段", "title_resolved": "手册"})()
+    ]
+
+    def fake_stream(*_args, **_kwargs):
+        yield _revision_case_json()
+
+    mock_stream.side_effect = fake_stream
+    _user("ai_rev_miss", "r")
+    tok = _login("ai_rev_miss", "r")
+    pid = _project(tok)
+    client = TestClient(app)
+
+    with client.stream(
+        "POST",
+        f"/api/v1/projects/{pid}/ai/generate-testcases/stream",
+        headers={"Authorization": f"Bearer {tok}"},
+        json=_revision_payload(knowledge_library_id=8),
+    ) as response:
+        body = response.read().decode("utf-8")
+
+    assert mock_rag.call_count == 1
+    assert '"type": "rag_context"' in body
+    assert "新知识库片段" in body
+    assert "复用上一轮检索结果" not in body
+
+
+@patch("app.api.ai.ai_generate.run_agent_pipeline")
+@patch("app.api.ai.ai_generate.llm.chat_complete_stream")
+@patch("app.api.ai.ai_generate.llm.chat_complete")
+@patch("app.api.ai.ai_generate.rag_search_hits")
+def test_agent_mode_with_drafts_revises_instead_of_analyzing(
+    mock_rag, mock_llm, mock_stream, mock_pipeline, monkeypatch
+):
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test")
+    mock_rag.return_value = []
+
+    def fake_stream(*_args, **_kwargs):
+        yield _revision_case_json()
+
+    mock_stream.side_effect = fake_stream
+    _user("ai_rev_agent", "r")
+    tok = _login("ai_rev_agent", "r")
+    pid = _project(tok)
+    client = TestClient(app)
+
+    with client.stream(
+        "POST",
+        f"/api/v1/projects/{pid}/ai/generate-testcases/stream",
+        headers={"Authorization": f"Bearer {tok}"},
+        json=_revision_payload(generate_mode="agent", knowledge_library_id=None),
+    ) as response:
+        body = response.read().decode("utf-8")
+
+    assert '"type": "done"' in body
+    assert "修改轮已跳过自动评审" in body
+    assert "requirement_analysis" not in body
+    mock_pipeline.assert_not_called()
+    mock_llm.assert_not_called()
+    assert mock_stream.call_count == 1

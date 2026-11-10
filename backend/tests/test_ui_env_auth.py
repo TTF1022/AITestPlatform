@@ -11,12 +11,14 @@ from app.services.identity import auth_service
 from app.services.ui_automation.playwright_cli_session import PlaywrightCliSession
 from app.services.ui_automation.ui_env_auth import (
     account_auth_flags,
+    browser_auth_satisfies_business,
     decode_auth_states,
     effective_run_auth_mode,
     encode_auth_states,
     local_storage_init_script,
     resolve_browser_auth,
     set_account_storage_state,
+    storage_state_account_names,
 )
 from tests.conftest import TestingSessionLocal
 
@@ -205,6 +207,66 @@ def test_resolve_browser_auth_account_storage(monkeypatch):
     assert auth.storage_state == {"cookies": []}
     missing = resolve_browser_auth(env, auth_mode="account", account_name="guest")
     assert missing.skip_login is False
+
+
+def test_follow_env_auto_selects_single_storage_account(monkeypatch):
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    env = SimpleNamespace(
+        auth_states_encrypted=None,
+        accounts_json=[{"name": "admin"}, {"name": "guest"}],
+        secrets_encrypted=None,
+        variables_json={},
+        token_inject="none",
+        token_storage_key=None,
+        inject_headers_json=None,
+        inject_local_storage_json=None,
+    )
+    set_account_storage_state(env, "admin", {"cookies": [{"name": "sid", "value": "x"}]})
+    assert storage_state_account_names(env) == ["admin"]
+    auth = resolve_browser_auth(env, apply_env_defaults=True)
+    assert auth.mode == "account"
+    assert auth.account_name == "admin"
+    assert browser_auth_satisfies_business(auth) is True
+
+
+def test_follow_env_requires_selection_for_multiple_storage_accounts(monkeypatch):
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    env = SimpleNamespace(
+        auth_states_encrypted=None,
+        accounts_json=[{"name": "admin"}, {"name": "auditor"}],
+        secrets_encrypted=None,
+        variables_json={},
+        token_inject="none",
+        token_storage_key=None,
+        inject_headers_json=None,
+        inject_local_storage_json=None,
+    )
+    set_account_storage_state(env, "admin", {"cookies": []})
+    set_account_storage_state(env, "auditor", {"cookies": []})
+    auth = resolve_browser_auth(env, apply_env_defaults=True)
+    assert auth.account_selection_required is True
+    assert auth.available_accounts == ["admin", "auditor"]
+    selected = resolve_browser_auth(env, auth_mode="account", account_name="auditor")
+    assert selected.account_name == "auditor"
+    assert selected.storage_state == {"cookies": []}
+
+
+def test_token_inject_satisfies_business_without_storage_state(monkeypatch):
+    monkeypatch.setattr(settings, "settings_encryption_key", Fernet.generate_key().decode())
+    env = SimpleNamespace(
+        auth_states_encrypted=None,
+        accounts_json=[],
+        secrets_encrypted=None,
+        variables_json={"access_token": "jwt"},
+        token_inject="none",
+        token_storage_key=None,
+        inject_headers_json=None,
+        inject_local_storage_json={"access_token": "{{access_token}}"},
+    )
+    auth = resolve_browser_auth(env, apply_env_defaults=True)
+    assert auth.storage_state is None
+    assert auth.local_storage == {"access_token": "jwt"}
+    assert browser_auth_satisfies_business(auth) is True
 
 
 def test_cli_context_options_include_storage_and_headers():
