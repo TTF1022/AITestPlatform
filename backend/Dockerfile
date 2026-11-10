@@ -57,13 +57,14 @@ RUN apt-get update \
     && for i in 1 2 3; do playwright install-deps chromium && break || sleep 5; done \
     && rm -rf /var/lib/apt/lists/*
 
-# 浏览器走官方 CDN（含 linux-arm64）；失败重试，仍失败则跳过以免阻断一键启动（UI 自动化需后续自行安装）
+# 浏览器走官方 CDN（含 linux-arm64）；失败重试。UI 自动化依赖 Chromium，构建失败则中止。
 RUN for i in 1 2 3; do \
       playwright install chromium && break; \
       echo "[playwright] chromium download failed (attempt $i), retrying..."; \
       sleep 8; \
     done \
-    || echo "[playwright] WARN: chromium not installed; API 仍可用，UI 自动化暂不可用"
+    && test -d /root/.cache/ms-playwright \
+    || (echo "[playwright] ERROR: chromium not installed; rebuild required for UI automation" && exit 1)
 
 # UI 场景 Agent / 探索用的 Node 运行器（与仓库根同级）
 WORKDIR /workspace/ui-runner
@@ -71,8 +72,15 @@ COPY ui-runner/package.json ui-runner/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --registry=https://registry.npmmirror.com
 COPY ui-runner/ ./
-RUN npx playwright install chromium \
-    || echo "[playwright/node] WARN: chromium not installed"
+# 顶层 playwright + @playwright/cli 嵌套 playwright-core 都需要 Chromium；CLI 默认勿装 branded chrome
+RUN for i in 1 2 3; do \
+      npx playwright install chromium && break; \
+      echo "[playwright/node] chromium download failed (attempt $i), retrying..."; \
+      sleep 8; \
+    done \
+    && (npx --no-install playwright-cli install || npx --no-install playwright-cli install-browser chromium || true) \
+    && test -d /root/.cache/ms-playwright \
+    || (echo "[playwright/node] ERROR: chromium not installed for ui-runner" && exit 1)
 
 WORKDIR /workspace/backend
 

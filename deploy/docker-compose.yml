@@ -67,12 +67,13 @@ services:
       - raina-testhub-infra-network
 
   minio:
-    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
+    # minio/minio 已从 Docker Hub 下架，quay.io 匿名拉取也 401；改用社区 fork
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
     container_name: raina-testhub-infra-minio
     restart: unless-stopped
     environment:
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
       TZ: Asia/Shanghai
     volumes:
       - minio_data:/minio_data

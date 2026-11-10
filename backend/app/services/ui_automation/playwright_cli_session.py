@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import tempfile
@@ -14,6 +15,19 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 _RUNNER_DIR = Path(__file__).resolve().parents[4] / "ui-runner"
+
+
+def running_in_container() -> bool:
+    """True when the process is inside Docker/K8s (no display for headed Chromium)."""
+    if os.environ.get("RAINIA_DOCKER", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if Path("/.dockerenv").is_file():
+        return True
+    try:
+        cgroup = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "docker" in cgroup or "kubepods" in cgroup or "containerd" in cgroup
 _REF = re.compile(r"^(?:ref=)?(e\d+)$", re.I)
 _LOCATOR_REF = re.compile(
     r"""^(?:page\.)?locator\(\s*['\"](?:ref=)?e\d+['\"]\s*\)$""",
@@ -78,6 +92,11 @@ class PlaywrightCliSession:
         if missing:
             raise RuntimeError(missing)
         self.session_name = session_name or f"raina-{uuid.uuid4().hex[:10]}"
+        if headed and running_in_container():
+            log.warning(
+                "容器内无显示器，已将 headed=True 降级为 headless（UI 场景 Agent / playwright-cli）"
+            )
+            headed = False
         self.headed = headed
         self.timeout_ms = max(3000, int(timeout_ms))
         self.cwd = Path(cwd or _RUNNER_DIR)
@@ -183,7 +202,9 @@ class PlaywrightCliSession:
                 log.warning("CDP open failed, falling back to playwright-cli open: %s", ex)
                 self._shutdown_cdp_browser()
                 self.cdp_endpoint = None
-        args = ["open", url]
+        # @playwright/cli defaults to branded Chrome (/opt/google/chrome/chrome).
+        # Docker / CI images only ship Playwright Chromium — force that channel.
+        args = ["open", url, "--browser", "chromium"]
         if self.headed:
             args.append("--headed")
         self.run(*args)

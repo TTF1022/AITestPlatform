@@ -807,3 +807,60 @@ def test_playwright_cli_screenshot_uses_context_page():
     sess.cdp_endpoint = "http://127.0.0.1:9222"
     assert sess.screenshot() == b"png-bytes"
     page.screenshot.assert_called()
+
+
+def test_playwright_cli_open_fallback_uses_chromium_browser():
+    from app.services.ui_automation.playwright_cli_session import PlaywrightCliSession
+
+    with patch("app.services.ui_automation.playwright_cli_session.cli_ready", return_value=None):
+        sess = PlaywrightCliSession(use_cdp=False, headed=False)
+    captured: list[tuple[str, ...]] = []
+
+    def _run(*parts: str, check: bool = True) -> str:
+        captured.append(parts)
+        return "ok"
+
+    sess.run = _run  # type: ignore[method-assign]
+    sess.open("https://example.com/")
+    assert captured
+    assert captured[0][:2] == ("open", "https://example.com/")
+    assert "--browser" in captured[0]
+    assert "chromium" in captured[0]
+    assert "--headed" not in captured[0]
+
+
+def test_playwright_cli_open_fallback_headed_keeps_flag_outside_container():
+    from app.services.ui_automation.playwright_cli_session import PlaywrightCliSession
+
+    with (
+        patch("app.services.ui_automation.playwright_cli_session.cli_ready", return_value=None),
+        patch(
+            "app.services.ui_automation.playwright_cli_session.running_in_container",
+            return_value=False,
+        ),
+    ):
+        sess = PlaywrightCliSession(use_cdp=False, headed=True)
+    captured: list[tuple[str, ...]] = []
+
+    def _run(*parts: str, check: bool = True) -> str:
+        captured.append(parts)
+        return "ok"
+
+    sess.run = _run  # type: ignore[method-assign]
+    sess.open("https://example.com/")
+    assert "--browser" in captured[0] and "chromium" in captured[0]
+    assert "--headed" in captured[0]
+
+
+def test_playwright_cli_session_forces_headless_in_container():
+    from app.services.ui_automation.playwright_cli_session import PlaywrightCliSession
+
+    with (
+        patch("app.services.ui_automation.playwright_cli_session.cli_ready", return_value=None),
+        patch(
+            "app.services.ui_automation.playwright_cli_session.running_in_container",
+            return_value=True,
+        ),
+    ):
+        sess = PlaywrightCliSession(headed=True)
+    assert sess.headed is False

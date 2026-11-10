@@ -12,6 +12,10 @@ docker compose up -d --build
 
 访问 http://127.0.0.1:3000 。API 首次启动会自动创建默认超管 `admin` / `admin123`，无需再跑脚本。可选根目录 `.env` 配置 `LLM_API_KEY` 等。
 
+镜像内已安装 Playwright **Chromium**（不是 Google Chrome）。Worker 容器会设 `RAINIA_DOCKER=1` 与较大 `shm_size`；容器内无显示器时 UI 场景 Agent 会自动降级为**无头**。若日志出现 `/opt/google/chrome/chrome` 或提示 `npx playwright install chrome`，说明镜像过旧或未走 Chromium 通道，请 `docker compose up -d --build worker backend` 重建，**不要**在容器里装 branded Chrome。
+
+一键栈里跑 UI 自动化时，UI 环境的 Base URL 须写成 compose 服务名（例如测本平台前端用 `http://frontend`，**不要**写 `http://localhost:3000`——Worker 容器内的 localhost 不是宿主机）。被测站若在宿主机上，可用 `http://host.docker.internal:<端口>`（Docker Desktop）。
+
 ### 方式二：仅中间件（开发调试）
 
 编排在 `deploy/`，不要在仓库根目录执行：
@@ -89,6 +93,8 @@ npm install
 # 国内可加速：npm install --registry=https://registry.npmmirror.com
 npx playwright install chromium
 ```
+
+`ui-runner/.playwright/cli.config.json` 已将 `@playwright/cli` 默认浏览器设为 Chromium（带 `--no-sandbox`），与 Docker 镜像一致；勿改成 `chrome` 除非本机已安装 Google Chrome。
 
 装完后确认存在：`ui-runner/node_modules/@playwright/cli` 与 `@midscene/web`。然后**重启 Celery Worker** 再发起探索。
 
