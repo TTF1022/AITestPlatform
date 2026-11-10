@@ -4,6 +4,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.models.functional import testcase as testcase_models
 from app.models.functional.requirement import Requirement
 from app.models.identity.user import User
 from app.services.identity import auth_service
@@ -84,6 +85,22 @@ def _set_analysis(requirement_id: int) -> None:
         db.close()
 
 
+def _add_test_case(project_id: int, requirement_id: int) -> None:
+    db = TestingSessionLocal()
+    try:
+        db.add(
+            testcase_models.TestCase(
+                project_id=project_id,
+                requirement_id=requirement_id,
+                title="登录主路径",
+                overall_expected="登录成功",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
 @patch(
     "app.services.functional.requirement_content.requirement_images_for_ai",
     return_value=[("image/png", b"png")],
@@ -106,6 +123,7 @@ def test_draft_with_analysis_persists_without_images(mock_llm, _mock_images):
     assert created.status_code == 201
     rid = created.json()["id"]
     _set_analysis(rid)
+    _add_test_case(pid, rid)
 
     drafted = client.post(
         f"/api/v1/projects/{pid}/requirements/{rid}/test-plan-draft",
@@ -123,7 +141,14 @@ def test_draft_with_analysis_persists_without_images(mock_llm, _mock_images):
     assert "账号密码登录" in user_content
     assert '"module": "登录"' in user_content or '"module":"登录"' in user_content
     assert "据此定范围、优先级和风险" in user_content
+    assert "规模参考（用于粗估人天与进度，非精确排期）" in user_content
+    assert "功能模块 1 个，功能项 1 个，界面页 1 个，待澄清项 0 个" in user_content
+    assert "已关联功能用例 1 条" in user_content
+    assert "人力不明时按 1 名测试估算" in user_content
     assert "image_url" not in user_content
+    system_content = mock_llm.messages[0]["content"]
+    assert "不要仅填「待确认」" in system_content
+    assert "按合计人天除以人数估算工作日跨度" in system_content
     assert mock_llm.call_args.kwargs.get("json_mode") is False
 
     got = client.get(f"/api/v1/projects/{pid}/requirements/{rid}", headers=h)

@@ -5,11 +5,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class UiScenarioAgentSessionCreate(BaseModel):
     prompt: str = Field(default="", max_length=8000)
+    # Preferred: multi-select functional cases. testcase_id kept for compat (merged into ids).
+    testcase_ids: list[int] = Field(default_factory=list)
     testcase_id: int | None = None
     env_id: int | None = None
     browser: str | None = Field(default=None, max_length=32)
@@ -20,14 +22,69 @@ class UiScenarioAgentSessionCreate(BaseModel):
     auth_mode: Literal["none", "account", "token"] | None = None
     account_name: str | None = Field(default=None, max_length=128)
     execution_mode: Literal["explore_codegen", "agent_once"] = "explore_codegen"
-    # scenario = one end-to-end script; cases = split independent case matrix
-    script_layout: Literal["scenario", "cases"] = "scenario"
+
+    @field_validator("testcase_ids", mode="before")
+    @classmethod
+    def _coerce_ids(cls, v: Any) -> list[int]:
+        if v is None:
+            return []
+        if isinstance(v, list):
+            out: list[int] = []
+            for x in v:
+                try:
+                    out.append(int(x))
+                except (TypeError, ValueError):
+                    continue
+            return out
+        return []
+
+    @model_validator(mode="after")
+    def _merge_testcase_id(self) -> UiScenarioAgentSessionCreate:
+        ids = list(self.testcase_ids or [])
+        if self.testcase_id is not None and self.testcase_id not in ids:
+            ids.insert(0, int(self.testcase_id))
+        # Dedupe preserving order
+        seen: set[int] = set()
+        merged: list[int] = []
+        for i in ids:
+            if i not in seen:
+                seen.add(i)
+                merged.append(i)
+        self.testcase_ids = merged
+        if merged and self.testcase_id is None:
+            self.testcase_id = merged[0]
+        elif not merged:
+            self.testcase_id = None
+        return self
 
 
 class UiScenarioAgentMessage(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     # When set, revise that case_scripts row; otherwise first ready / playwright_code.
     case_id: str = Field(default="", max_length=64)
+    # Optional retune fields when re-exploring from error (manual stop / failed explore).
+    env_id: int | None = None
+    browser: str | None = Field(default=None, max_length=32)
+    headed: bool | None = None
+    auth_mode: Literal["none", "account", "token"] | None = None
+    account_name: str | None = Field(default=None, max_length=128)
+    testcase_ids: list[int] | None = None
+    testcase_id: int | None = None
+
+    @field_validator("testcase_ids", mode="before")
+    @classmethod
+    def _coerce_ids(cls, v: Any) -> list[int] | None:
+        if v is None:
+            return None
+        if isinstance(v, list):
+            out: list[int] = []
+            for x in v:
+                try:
+                    out.append(int(x))
+                except (TypeError, ValueError):
+                    continue
+            return out
+        return None
 
 
 class UiScenarioAgentConfirm(BaseModel):
@@ -41,6 +98,10 @@ class UiScenarioAgentTrialRun(BaseModel):
     case_id: str = Field(default="", max_length=64)
     headed: bool = True
     script: str | None = Field(default=None, max_length=200000)
+
+
+class UiScenarioAgentTrialRepair(BaseModel):
+    case_id: str = Field(default="", max_length=64)
 
 
 class UiScenarioAgentSessionSummary(BaseModel):
@@ -59,6 +120,7 @@ class UiScenarioAgentSessionOut(BaseModel):
     status: str
     prompt: str
     testcase_id: int | None = None
+    testcase_ids: list[int] = Field(default_factory=list)
     env_id: int | None = None
     browser: str = "chromium"
     headed: bool = True

@@ -23,6 +23,7 @@ from app.schemas.ui_automation.ui_scenario_agent import (
     UiScenarioAgentSessionCreate,
     UiScenarioAgentSessionOut,
     UiScenarioAgentSessionSummary,
+    UiScenarioAgentTrialRepair,
     UiScenarioAgentTrialRun,
 )
 from app.services.api_automation.api_scenario_events import get_event_bus
@@ -35,6 +36,7 @@ from app.services.functional.testcase_run_finalize import (
 from app.services.ui_automation.ui_scenario_agent import (
     apply_user_message,
     confirm_session,
+    enqueue_session_trial_repair,
     enqueue_session_trial_run,
     extract_credentials_from_text,
     merge_credentials,
@@ -90,15 +92,37 @@ def _resolve_db() -> Session:
     return SessionLocal()
 
 
+def _testcase_ids_of(plan: dict, session_testcase_id: int | None) -> list[int]:
+    raw = plan.get("_testcase_ids")
+    ids: list[int] = []
+    if isinstance(raw, list):
+        for x in raw:
+            try:
+                ids.append(int(x))
+            except (TypeError, ValueError):
+                continue
+    if not ids and session_testcase_id is not None:
+        ids = [int(session_testcase_id)]
+    # Dedupe preserve order
+    seen: set[int] = set()
+    out: list[int] = []
+    for i in ids:
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
 def _session_out(row: UiScenarioAgentSession) -> UiScenarioAgentSessionOut:
     messages = row.messages_json if isinstance(row.messages_json, list) else []
     db_events = row.events_json if isinstance(row.events_json, list) else []
     live = get_event_bus().snapshot(row.thread_id)
     # Celery worker writes DB; API process bus may be empty — prefer longer list
-    events = live if len(live) >= len(db_events) else db_events
+    events = _events_with_seq(live if len(live) >= len(db_events) else db_events)
     creds = row.credentials_json if isinstance(row.credentials_json, dict) else {}
     has_creds = bool(creds.get("username") or creds.get("password") or creds.get("user"))
     plan = row.plan_json if isinstance(row.plan_json, dict) else {}
+    testcase_ids = _testcase_ids_of(plan, row.testcase_id)
     return UiScenarioAgentSessionOut(
         id=row.id,
         project_id=row.project_id,
@@ -107,6 +131,7 @@ def _session_out(row: UiScenarioAgentSession) -> UiScenarioAgentSessionOut:
         status=row.status,
         prompt=row.prompt or "",
         testcase_id=row.testcase_id,
+        testcase_ids=testcase_ids,
         env_id=row.env_id,
         browser=row.browser or "chromium",
         headed=bool(plan.get("_headed")),
@@ -139,6 +164,22 @@ def _session_out(row: UiScenarioAgentSession) -> UiScenarioAgentSessionOut:
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+def _event_with_seq(event: dict[str, Any], index: int) -> dict[str, Any]:
+    payload = dict(event)
+    payload["seq"] = index
+    return payload
+
+
+def _events_with_seq(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expose one stable identity/order for the same event over poll and SSE."""
+    out: list[dict[str, Any]] = []
+    for index, event in enumerate(events):
+        if not isinstance(event, dict):
+            continue
+        out.append(_event_with_seq(event, index))
+    return out
 
 
 def _session_title(prompt: str) -> str:
@@ -263,36 +304,60 @@ def create_session(
         if body.execution_mode in ("explore_codegen", "agent_once")
         else "explore_codegen"
     )
-    if body.testcase_id is not None:
-        tc = (
+    testcase_ids = list(body.testcase_ids or [])
+    cases_by_id: dict[int, TestCase] = {}
+    if testcase_ids:
+        rows_tc = (
             db.query(TestCase)
-            .filter(TestCase.id == body.testcase_id, TestCase.project_id == project_id)
-            .first()
+            .filter(TestCase.id.in_(testcase_ids), TestCase.project_id == project_id)
+            .all()
         )
-        if tc is None:
+        cases_by_id = {int(tc.id): tc for tc in rows_tc}
+        missing = [i for i in testcase_ids if i not in cases_by_id]
+        if missing:
             raise AppError("not_found", TEST_CASE_NOT_FOUND, status_code=404)
     elif execution_mode == "agent_once":
         raise AppError("bad_request", "Agent 直跑需要选择功能用例", status_code=400)
 
     env = resolve_env(db, project_id, body.env_id)
     prompt = (body.prompt or "").strip()
-    if not prompt and body.testcase_id is None:
-        raise AppError("bad_request", "请描述要自动化的流程，或选择一个功能用例", status_code=400)
+    if not prompt and not testcase_ids:
+        raise AppError("bad_request", "请描述要自动化的流程，或选择功能用例", status_code=400)
 
-    # Follow env inject unless auth_mode=none (login / skip inject).
+    # Explicit account must resolve a captured storageState. Follow/token may use inject KV.
     session_auth = normalize_auth_mode(body.auth_mode)
-    if session_auth != "none" and env_has_inject_config(env):
+    if session_auth == "account":
+        browser_auth = resolve_plan_browser_auth(
+            env, {"_auth_mode": "account", "_account_name": body.account_name}
+        )
+        if browser_auth.account_selection_required:
+            raise AppError(
+                "bad_request",
+                "环境中有多个已采集登录态的账号，请选择本次使用的账号",
+                status_code=400,
+            )
+        if not browser_auth.storage_state:
+            name = (body.account_name or "").strip()
+            detail = f"账号「{name}」" if name else "所选账号"
+            raise AppError(
+                "bad_request",
+                f"{detail}尚未采集 storageState，请先在 UI 环境中采集登录态",
+                status_code=400,
+            )
+    elif session_auth != "none" and env_has_inject_config(env):
         browser_auth = resolve_plan_browser_auth(
             env, {"_auth_mode": session_auth, "_account_name": body.account_name}
         )
         if not (browser_auth.extra_http_headers or browser_auth.local_storage):
             raise AppError("bad_request", UI_ENV_TOKEN_REQUIRED, status_code=400)
 
-    testdata_creds = (
-        extract_credentials_from_text(tc.test_data or "")
-        if body.testcase_id is not None
-        else {}
-    )
+    testdata_creds: dict = {}
+    for tid in testcase_ids:
+        tc = cases_by_id.get(tid)
+        if tc is not None:
+            testdata_creds = merge_credentials(
+                testdata_creds, extract_credentials_from_text(tc.test_data or "")
+            )
     creds = merge_credentials(testdata_creds, extract_credentials_from_text(prompt))
     thread_id = new_thread_id()
     get_event_bus().replace(thread_id, [])
@@ -300,25 +365,29 @@ def create_session(
     browser = (body.browser or env.browser or "chromium").strip() or "chromium"
     user_msg = (
         prompt
-        or ("请按功能用例直接执行并给出通过/失败" if execution_mode == "agent_once" else "请根据所选功能用例生成 UI 步骤")
+        or (
+            "请按功能用例直接执行并给出通过/失败"
+            if execution_mode == "agent_once"
+            else "请根据所选功能用例生成 UI 脚本"
+        )
     )
     account_name = (
         (body.account_name or "").strip() or None if session_auth == "account" else None
     )
-    script_layout = (
-        body.script_layout if body.script_layout in ("scenario", "cases") else "scenario"
-    )
-    # Bound functional case always produces one script; free-text scenario likewise.
-    single_case = body.testcase_id is not None or script_layout == "scenario"
-    if body.testcase_id is not None:
-        script_layout = "scenario"
+    if session_auth == "account" and not account_name:
+        account_name = resolve_plan_browser_auth(
+            env, {"_auth_mode": "account"}
+        ).account_name
+    # Bound functional cases → one script per case (preset matrix). Free text → explore then expand.
+    has_cases = bool(testcase_ids)
+    first_tc_id = testcase_ids[0] if testcase_ids else None
     row = UiScenarioAgentSession(
         project_id=project_id,
         user_id=user.id,
         thread_id=thread_id,
         status="running",
         prompt=prompt,
-        testcase_id=body.testcase_id,
+        testcase_id=first_tc_id,
         env_id=env.id,
         browser=browser,
         messages_json=[{"role": "user", "content": user_msg}],
@@ -329,8 +398,10 @@ def create_session(
             "_auth_mode": session_auth,
             "_account_name": account_name,
             "_execution_mode": execution_mode,
-            "_script_layout": script_layout,
-            "_single_case": single_case,
+            "_testcase_ids": testcase_ids,
+            # Free-text expands to many cases after explore; selected cases use preset matrix.
+            "_single_case": False,
+            "_bound_functional_cases": has_cases,
         },
         credentials_json=creds or None,
         events_json=[],
@@ -342,11 +413,11 @@ def create_session(
     db.commit()
     db.refresh(row)
 
-    if execution_mode == "agent_once" and body.testcase_id is not None:
+    if execution_mode == "agent_once" and first_tc_id is not None:
         run = create_agent_once_run(
             db,
             project_id=project_id,
-            case_id=body.testcase_id,
+            case_id=first_tc_id,
             user_id=user.id,
             env_id=env.id,
             session_id=row.id,
@@ -423,6 +494,18 @@ def post_message(
             return "inline"
         return enqueue_ui_scenario_agent(sid, queue=queue)
 
+    tune_keys = (
+        "env_id",
+        "browser",
+        "headed",
+        "auth_mode",
+        "account_name",
+        "testcase_id",
+        "testcase_ids",
+    )
+    explore_tune = {
+        key: getattr(body, key) for key in tune_keys if key in body.model_fields_set
+    }
     apply_user_message(
         db,
         row,
@@ -430,6 +513,7 @@ def post_message(
         case_id=(body.case_id or "").strip(),
         llm_cfg=llm_cfg,
         enqueue_explore=_enqueue,
+        explore_tune=explore_tune or None,
     )
     db.refresh(row)
     return _session_out(row)
@@ -468,8 +552,8 @@ def session_events(
             finally:
                 sdb.close()
             while idx < len(events):
-                yield _sse(events[idx])
-                ev = events[idx]
+                ev = _event_with_seq(events[idx], idx)
+                yield _sse(ev)
                 idx += 1
                 if ev.get("type") in ("error", "done"):
                     return
@@ -560,5 +644,33 @@ def trial_run(
         script=body.script,
         enqueue=_enqueue,
     )
+    db.refresh(row)
+    return _session_out(row)
+
+
+@router.post("/sessions/{session_id}/trial-repair", response_model=UiScenarioAgentSessionOut)
+def trial_repair(
+    project_id: int,
+    session_id: int,
+    body: UiScenarioAgentTrialRepair,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("editor")),
+    user: User = Depends(get_current_user),
+) -> UiScenarioAgentSessionOut:
+    row = _require_session(db, project_id, session_id, user_id=user.id)
+    plan = row.plan_json if isinstance(row.plan_json, dict) else {}
+    trial = plan.get("_trial") if isinstance(plan.get("_trial"), dict) else {}
+    requested = (body.case_id or "").strip()
+    current = str(trial.get("case_id") or "").strip()
+    if requested and requested != current:
+        raise AppError("bad_request", "只能修复最近一次试跑失败的用例", status_code=400)
+
+    def _enqueue(sid: int, queue: str) -> str | None:
+        if _trial_runner_override is not None:
+            _trial_runner_override(db, sid)
+            return "inline"
+        return enqueue_ui_scenario_agent_trial(sid, queue=queue)
+
+    enqueue_session_trial_repair(db, row, enqueue=_enqueue)
     db.refresh(row)
     return _session_out(row)

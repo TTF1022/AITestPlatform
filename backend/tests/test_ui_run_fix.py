@@ -731,6 +731,67 @@ def test_execute_node_script_maps_step_events_to_rows():
     assert emitted == ["goto", "click"]
 
 
+def test_execute_node_script_appends_error_after_partial_steps():
+    from app.services.ui_automation.node_ui_runner import execute_node_ui_script
+
+    emitted: list[str] = []
+
+    def fake_run_node(_script_name, _payload, **kwargs):
+        on_step_event = kwargs["on_step_event"]
+        on_step_event(
+            {
+                "order": 0,
+                "action": "goto",
+                "selector": "/",
+                "status": "passed",
+            }
+        )
+        raise RuntimeError("缺少 RAINAHUB_RESULT")
+
+    with patch(
+        "app.services.ui_automation.node_ui_runner._run_node",
+        side_effect=fake_run_node,
+    ):
+        rows = execute_node_ui_script(
+            base_url="http://localhost:5173",
+            script="async function run(page, agent) {}",
+            ctx={},
+            on_step=lambda row: emitted.append(str(row.get("status") or "")),
+        )
+
+    assert [row["status"] for row in rows] == ["passed", "error"]
+    assert "RAINAHUB_RESULT" in rows[-1]["error_message"]
+    assert emitted == ["passed", "error"]
+
+
+def test_execute_node_script_treats_unknown_step_status_as_error():
+    from app.services.ui_automation.node_ui_runner import execute_node_ui_script
+
+    def fake_run_node(_script_name, _payload, **kwargs):
+        kwargs["on_step_event"](
+            {
+                "order": 0,
+                "action": "click",
+                "selector": "#save",
+                "status": "unknown",
+            }
+        )
+        return {"ok": True, "error": ""}
+
+    with patch(
+        "app.services.ui_automation.node_ui_runner._run_node",
+        side_effect=fake_run_node,
+    ):
+        rows = execute_node_ui_script(
+            base_url="http://localhost:5173",
+            script="async function run(page, agent) {}",
+            ctx={},
+        )
+
+    assert rows[0]["status"] == "error"
+    assert "状态无效" in rows[0]["error_message"]
+
+
 def test_ui_run_executor_appends_script_on_log_to_log_lines():
     """Script-path progress from on_log should land in summary_json.log_lines."""
     from app.services.ui_automation.ui_run_executor import execute_ui_run

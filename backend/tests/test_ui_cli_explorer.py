@@ -21,10 +21,16 @@ from app.services.ui_automation.ui_explore_report import matrix_bind_issues
 def test_ref_helpers():
     assert is_element_ref("e12")
     assert is_element_ref("ref=e3")
+    assert is_element_ref("f1e12")
+    assert is_element_ref("ref=f1e3")
     assert not is_element_ref("role=button[name=登录]")
     assert normalize_ref("ref=e9") == "e9"
+    assert normalize_ref("ref=f1e367") == "f1e367"
+    assert normalize_ref("f1e49") == "f1e49"
     assert is_snapshot_ref_locator("e23")
+    assert is_snapshot_ref_locator("f1e367")
     assert is_snapshot_ref_locator('page.locator("e23")')
+    assert is_snapshot_ref_locator('page.locator("f1e23")')
     assert not is_snapshot_ref_locator('page.getByRole("button", { name: "登录" })')
     assert not is_snapshot_ref_locator('page.locator("#username")')
 
@@ -66,6 +72,24 @@ def test_locator_fields_from_snapshot():
     snap = '- button "新建项目" [ref=e23] [cursor=pointer]\n- textbox "账号" [ref=e12]'
     assert locator_fields_from_snapshot(snap, "e23") == {"role": "button", "name": "新建项目"}
     assert locator_fields_from_snapshot(snap, "ref=e12") == {"role": "textbox", "name": "账号"}
+
+    snap_frame = (
+        '- link "RainaAI测试平台" [ref=f1e7] [cursor=pointer]\n'
+        '- button "新建项目" [ref=f1e49] [cursor=pointer]\n'
+        '- textbox "名称" [ref=f1e367]'
+    )
+    assert locator_fields_from_snapshot(snap_frame, "f1e7") == {
+        "role": "link",
+        "name": "RainaAI测试平台",
+    }
+    assert locator_fields_from_snapshot(snap_frame, "ref=f1e49") == {
+        "role": "button",
+        "name": "新建项目",
+    }
+    assert locator_fields_from_snapshot(snap_frame, "f1e367") == {
+        "role": "textbox",
+        "name": "名称",
+    }
 
 
 def test_locator_fields_from_snapshot_child_text_and_colon():
@@ -125,6 +149,16 @@ def test_recover_durable_locator_falls_back_to_eval_then_snapshot():
     assert "getByRole" in expr2
     assert decision2.get("name") == "提交"
 
+    fake_cli3 = MagicMock()
+    fake_cli3.generate_locator.return_value = 'page.locator("f1e99")'
+    fake_cli3.extract_locator_attrs.return_value = {}
+    fake_cli3.snapshot.return_value = '- button "提交" [ref=f1e99]'
+    decision3: dict = {"action": "click", "selector": "f1e99"}
+    expr3 = recover_durable_locator(fake_cli3, "f1e99", decision3)
+    assert "getByRole" in expr3
+    assert decision3.get("name") == "提交"
+    assert 'locator("f1e99")' not in expr3
+
 
 def test_format_snapshot_action_candidates_includes_suggested_locator():
     from app.services.ui_automation.ui_cli_explorer import format_snapshot_action_candidates
@@ -134,6 +168,44 @@ def test_format_snapshot_action_candidates_includes_suggested_locator():
     )
     assert "建议locator=role=button[name=\"登录\"]" in text
     assert "[ref=e2]" in text
+
+
+def test_format_snapshot_action_candidates_scopes_to_open_dialog():
+    from app.services.ui_automation.ui_cli_explorer import (
+        format_snapshot_action_candidates,
+        modal_intercept_nudge,
+        ref_in_dialog_scope,
+        resolve_named_control_ref,
+        snapshot_has_open_dialog,
+    )
+
+    snap = (
+        '- button "新建项目" [ref=e43] [cursor=pointer]\n'
+        '- link "进入项目" [ref=e53] [cursor=pointer]\n'
+        '- dialog "新建项目"\n'
+        '  - textbox "项目名称" [ref=e100]\n'
+        '  - button "取消" [ref=e101]\n'
+        '  - button "创 建" [ref=e102]\n'
+    )
+    assert snapshot_has_open_dialog(snap)
+    text = format_snapshot_action_candidates(snap)
+    assert "弹窗已打开" in text
+    assert "e100" in text
+    assert "e102" in text
+    assert "e43" not in text
+    assert "e53" not in text
+    assert ref_in_dialog_scope(snap, "e100")
+    assert not ref_in_dialog_scope(snap, "e43")
+    assert (
+        resolve_named_control_ref(snap, role="button", name="创 建")
+        == "e102"
+    )
+    nudge = modal_intercept_nudge(
+        snap, error="TimeoutError: ant-modal-wrap intercepts pointer events"
+    )
+    assert "禁止再点" in nudge
+    assert "e100" in nudge
+    assert "e43" not in nudge
 
 
 def test_apply_cli_decision_recovers_locator_via_eval():
@@ -559,10 +631,10 @@ def test_run_playwright_cli_engine_single_case_skips_derive(monkeypatch):
     )
 
     def boom(*args, **kwargs):
-        raise AssertionError("derive_matrix_from_explore should not run for _single_case")
+        raise AssertionError("expand_cases_from_test_design should not run for _single_case")
 
     monkeypatch.setattr(
-        "app.services.ui_automation.ui_explore_engines.derive_matrix_from_explore",
+        "app.services.ui_automation.ui_explore_engines.expand_cases_from_test_design",
         boom,
     )
     llm = MagicMock()

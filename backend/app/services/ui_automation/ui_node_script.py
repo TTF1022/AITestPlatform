@@ -507,6 +507,9 @@ def _assert_statements(
         text = value or str(step.get("target") or "")
         if not text:
             return []
+        # Snapshot refs (e23 / f1e659) are not visible page text — never emit getByText(ref).
+        if is_snapshot_ref_locator(text):
+            return []
         needle = text
         if len(needle) > 40 and ("完成" in needle or "通过" in needle or "成功" in needle):
             for token in ("成功", "首页", "错误", "必填", "完成", "通过"):
@@ -608,17 +611,22 @@ def matrix_to_case_scripts(
             if code and not script_has_assert(code):
                 # Still emit code; dry-run gate will fail if no assert
                 pass
-        cases.append(
-            {
-                "id": cid,
-                "name": name,
-                "ready": ready,
-                "code": code,
-                "start_url": str(row.get("start_url") or start_path or "/"),
-                "needs_auth": needs_auth and not _is_login_case_name(name),
-                "is_login": _is_login_case_name(name),
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": cid,
+            "name": name,
+            "ready": ready,
+            "code": code,
+            "start_url": str(row.get("start_url") or start_path or "/"),
+            "needs_auth": needs_auth and not _is_login_case_name(name),
+            "is_login": _is_login_case_name(name),
+        }
+        mid = row.get("manual_case_id")
+        if mid is not None:
+            try:
+                entry["manual_case_id"] = int(mid)
+            except (TypeError, ValueError):
+                pass
+        cases.append(entry)
     return cases
 
 

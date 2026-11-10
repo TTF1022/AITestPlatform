@@ -50,6 +50,7 @@ from app.services.ui_automation.ui_node_script import (
 from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_SCRIPT_POLICY
 from app.services.ui_automation.ui_env_auth import (
     BrowserAuth,
+    browser_auth_satisfies_business,
     env_has_inject_config,
     normalize_auth_mode,
     resolve_browser_auth,
@@ -66,6 +67,7 @@ from app.user_messages import (
 log = logging.getLogger(__name__)
 
 MANUAL_STOP_MESSAGE = "已手动停止探索"
+TRIAL_REPAIR_MAX = 2
 
 _COMBO_CREDS = [
     # 账号密码：admin admin123  /  账号密码 admin admin123
@@ -273,14 +275,21 @@ def _attach_explore_report(
     """Annotate steps, build explore report, persist into plan_json."""
     case_scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
     bound_matrix = plan.get("matrix") if isinstance(plan.get("matrix"), list) else None
-    plan = ensure_plan_matrix(plan)
+    bound_cases = bool(plan.get("_bound_functional_cases"))
+    plan = ensure_plan_matrix(plan, synthesize_if_empty=bound_cases)
     if bound_matrix:
         plan["matrix"] = bound_matrix
     if case_scripts:
         plan["case_scripts"] = case_scripts
     # Prefer matrix already bound by explore engine (structured steps + ready flags).
     annotated = annotate_steps(steps, matrix=plan.get("matrix") if isinstance(plan.get("matrix"), list) else [])
-    report = build_explore_report(plan=plan, steps=annotated, script=script, engine=engine)
+    report = build_explore_report(
+        plan=plan,
+        steps=annotated,
+        script=script,
+        engine=engine,
+        synthesize_matrix=bound_cases,
+    )
     if isinstance(plan.get("matrix"), list) and plan["matrix"]:
         report["matrix"] = plan["matrix"]
     plan["explore_report"] = report
@@ -298,7 +307,7 @@ def _emit_matrix_summary(db: Session, session: UiScenarioAgentSession, plan: dic
     preview = "；".join(lines[:8])
     if len(lines) > 8:
         preview += f"…（共 {len(lines)} 条）"
-    _emit_commit(db, session, node="plan", message=f"用例矩阵（{len(lines)}）：{preview}")
+    _emit_commit(db, session, node="plan", message=f"用例（{len(lines)}）：{preview}")
     get_event_bus().append(session.thread_id, {"type": "matrix", "matrix": matrix})
 
 
@@ -381,7 +390,7 @@ def build_plan_from_prompt(
         "case_name(string 建议场景名), "
         "username(string 可选，用户明文给出的登录账号), "
         "password(string 可选，用户明文给出的登录密码)。"
-        "不要输出 matrix / 用例矩阵；用例脚本在探索完成后再生成。"
+        "不要输出 matrix；用例脚本在探索完成后再按测试设计生成。"
         "checklist 写业务场景级检查点（登录、各业务模块），便于一次探索走完；"
         "不要写成单步操作（填账号、点登录、点确定）。"
         "若用户在需求中写了账号与密码，填入 username/password；未给出则两键省略或空字符串。"
@@ -696,37 +705,16 @@ def _explore_with_engine(
                 skip_login=auth.skip_login,
             )
     except AppError as ex:
-        session.status = "error"
-        session.error_message = ex.message
-        _emit_commit(db, session, node="error", message=ex.message, level="error")
-        get_event_bus().append(session.thread_id, {"type": "error", "message": ex.message})
-        _finalize_agent_once_on_failure(db, session, status="error", error_message=ex.message)
-        db.commit()
+        _settle_explore_failure(db, session, ex.message)
         return
     except Exception as ex:  # noqa: BLE001
-        msg = str(ex)
-        stopped = MANUAL_STOP_MESSAGE in msg
+        stopped = MANUAL_STOP_MESSAGE in str(ex)
         if not stopped:
             log.exception("ui engine explore failed id=%s engine=%s", session.id, engine)
         db.refresh(session)
-        if session.status != "error":
-            session.status = "error"
-        session.error_message = MANUAL_STOP_MESSAGE if stopped else msg
-        _emit_commit(
-            db,
-            session,
-            node="error",
-            message=session.error_message,
-            level="warn" if stopped else "error",
+        _settle_explore_failure(
+            db, session, MANUAL_STOP_MESSAGE if stopped else str(ex), stopped=stopped
         )
-        get_event_bus().append(session.thread_id, {"type": "error", "message": session.error_message})
-        _finalize_agent_once_on_failure(
-            db,
-            session,
-            status="cancelled" if stopped else "error",
-            error_message=session.error_message,
-        )
-        db.commit()
         return
 
     # Human-assist path mutates the row via a separate SessionLocal; reload before write-back.
@@ -734,28 +722,18 @@ def _explore_with_engine(
     # Stop may have landed while the engine was finishing / codegen — do not overwrite.
     if session.status not in ("running", "awaiting_human") or _should_cancel():
         if session.status != "error":
-            session.status = "error"
-            session.error_message = MANUAL_STOP_MESSAGE
-            _emit_commit(
-                db,
-                session,
-                node="explore",
-                message=MANUAL_STOP_MESSAGE,
-                level="warn",
+            _settle_explore_failure(
+                db, session, MANUAL_STOP_MESSAGE, stopped=True, node="explore"
             )
-            get_event_bus().append(
-                session.thread_id, {"type": "error", "message": MANUAL_STOP_MESSAGE}
-            )
-            _finalize_agent_once_on_failure(
-                db, session, status="cancelled", error_message=MANUAL_STOP_MESSAGE
-            )
-            db.commit()
         return
     # Drop any captured storageState — auth is env inject KV, not per-account storage.
     if isinstance(plan, dict):
         plan.pop("_captured_storage_state", None)
-    if isinstance(session.plan_json, dict):
-        session.plan_json.pop("_captured_storage_state", None)
+    if isinstance(session.plan_json, dict) and "_captured_storage_state" in session.plan_json:
+        # JSON column is not mutation-tracked; reassign a new dict so the change is flushed.
+        session.plan_json = {
+            k: v for k, v in session.plan_json.items() if k != "_captured_storage_state"
+        }
     _complete_explore(
         db,
         session,
@@ -809,6 +787,28 @@ def _finalize_agent_once_on_failure(
                 "case_run_status": run.status,
             },
         )
+
+
+def _settle_explore_failure(
+    db: Session,
+    session: UiScenarioAgentSession,
+    message: str,
+    *,
+    stopped: bool = False,
+    node: str = "error",
+) -> None:
+    """Park the session in error (manual stop included, so the user can keep chatting)."""
+    session.status = "error"
+    session.error_message = message
+    _emit_commit(db, session, node=node, message=message, level="warn" if stopped else "error")
+    get_event_bus().append(session.thread_id, {"type": "error", "message": message})
+    _finalize_agent_once_on_failure(
+        db,
+        session,
+        status="cancelled" if stopped else "error",
+        error_message=message,
+    )
+    db.commit()
 
 
 def _complete_explore(
@@ -882,13 +882,21 @@ def _complete_explore(
     session.playwright_code = code
     # Prefer first ready script from explore codegen.
     case_scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
+    verified_codes = [
+        str(c.get("code") or "")
+        for c in case_scripts
+        if isinstance(c, dict)
+        and c.get("verify_status") == "passed"
+        and str(c.get("code") or "").strip()
+    ]
     ready_codes = [
         str(c.get("code") or "")
         for c in case_scripts
         if isinstance(c, dict) and c.get("ready") and str(c.get("code") or "").strip()
     ]
-    if ready_codes:
-        code = ready_codes[0]
+    preferred_codes = verified_codes or ready_codes
+    if preferred_codes:
+        code = preferred_codes[0]
         session.playwright_code = code
         plan["case_scripts"] = case_scripts
         session.plan_json = plan
@@ -917,12 +925,28 @@ def _complete_explore(
     if script_kind == "python":
         assistant = (
             "已生成探索报告与 Python 脚本（snapshot 探索）。"
-            "左侧可查看用例矩阵 / driver 与脚本；确认后才会写入 UI 用例。"
+            "左侧可查看用例 / driver 与脚本；确认后才会写入 UI 用例。"
         )
     else:
+        generated_n = len([c for c in case_scripts if isinstance(c, dict)])
+        passed_n = len(
+            [
+                c
+                for c in case_scripts
+                if isinstance(c, dict) and c.get("verify_status") == "passed"
+            ]
+        )
+        repaired_n = len(
+            [
+                c
+                for c in case_scripts
+                if isinstance(c, dict) and int(c.get("attempts") or 0) > 1
+            ]
+        )
         assistant = (
             "已生成探索报告与 Node 脚本（稳定步用 Playwright，动态步用 Midscene）。"
-            "左侧可查看用例矩阵动作与脚本；确认后才会写入 UI 用例。"
+            f"subagent 共生成 {generated_n} 条，自动试跑通过 {passed_n} 条，修复 {repaired_n} 条。"
+            "左侧可查看用例动作与脚本；确认后才会写入 UI 用例。"
         )
     if stuck:
         assistant = f"{assistant}\n\n{stuck}"
@@ -948,7 +972,7 @@ def execute_session_explore(
     if session is None:
         log.warning("ui scenario session %s not found", session_id)
         return
-    # Stop writes status=error (not cancelled); never restart a stopped/settled session.
+    # Manual stop parks status=error so the user can chat / re-explore; never restart settled sessions.
     if session.status in ("cancelled", "confirmed", "done", "awaiting_confirm", "error"):
         return
 
@@ -984,40 +1008,84 @@ def execute_session_explore(
         _emit_commit(db, session, node="plan", message="正在生成探索计划…")
 
         extra_prompt = (session.prompt or "").strip()
-        manual_steps: list[dict[str, str]] = []
         title = extra_prompt or "UI 探索"
-        if session.testcase_id:
-            tc = (
+        prior_ids = prior_plan.get("_testcase_ids") if isinstance(prior_plan.get("_testcase_ids"), list) else []
+        testcase_ids: list[int] = []
+        for x in prior_ids:
+            try:
+                testcase_ids.append(int(x))
+            except (TypeError, ValueError):
+                continue
+        if not testcase_ids and session.testcase_id is not None:
+            testcase_ids = [int(session.testcase_id)]
+
+        if testcase_ids:
+            from app.services.ui_automation.ui_explore_report import matrix_rows_from_testcases
+
+            rows_tc = (
                 db.query(TestCase)
                 .options(joinedload(TestCase.steps))
-                .filter(TestCase.id == session.testcase_id, TestCase.project_id == session.project_id)
-                .first()
+                .filter(TestCase.id.in_(testcase_ids), TestCase.project_id == session.project_id)
+                .all()
             )
-            if tc is None:
+            by_id = {int(tc.id): tc for tc in rows_tc}
+            missing = [i for i in testcase_ids if i not in by_id]
+            if missing:
                 raise AppError("not_found", TEST_CASE_NOT_FOUND, status_code=404)
-            title = tc.title
-            td_text = case_test_data_text(variables=tc.variables_json, test_data=tc.test_data)
-            # Structured variables win over prose credential scrape
-            case_vars = as_str_dict(tc.variables_json)
-            if case_vars:
-                ctx.update(case_vars)
-            manual_steps = [{"action": s.action, "expected": s.expected} for s in (tc.steps or [])]
-            # Do not regex-scrape username/password from case prose into ctx — Agent reads
-            # credentials from plan/test_data/steps in decide. Keep variables_json + explicit creds only.
+            case_payloads: list[dict[str, Any]] = []
+            checklist: list[str] = []
+            goal_parts: list[str] = []
+            for tid in testcase_ids:
+                tc = by_id[tid]
+                td_text = case_test_data_text(variables=tc.variables_json, test_data=tc.test_data)
+                case_vars = as_str_dict(tc.variables_json)
+                if case_vars:
+                    ctx.update(case_vars)
+                steps = [{"action": s.action, "expected": s.expected} for s in (tc.steps or [])]
+                case_payloads.append(
+                    {
+                        "id": tid,
+                        "title": tc.title,
+                        "steps": steps,
+                        "test_data": td_text,
+                        "overall_expected": tc.overall_expected or "",
+                        "precondition": tc.precondition or "",
+                    }
+                )
+                goal_parts.append(tc.title)
+                for s in steps:
+                    act = (s.get("action") or "").strip()
+                    if act:
+                        checklist.append(f"[{tc.title}] {act}")
+            title = "；".join(goal_parts) if len(goal_parts) <= 3 else f"{goal_parts[0]} 等 {len(goal_parts)} 条用例"
+            # Planning LLM for start_path/goal; matrix comes from selected cases (no正反扩展).
             plan = build_plan_from_testcase(
-                title=tc.title,
-                steps=manual_steps,
+                title=title,
+                steps=[{"action": c, "expected": ""} for c in checklist[:20]],
                 base_url=base_url,
                 llm_cfg=cfg,
-                test_data=td_text or None,
-                overall_expected=tc.overall_expected,
-                precondition=tc.precondition,
+                test_data=None,
+                overall_expected=None,
+                precondition=None,
                 extra_prompt=extra_prompt,
                 skip_login=browser_auth.skip_login,
             )
-            plan["case_name"] = tc.title
+            start = str(plan.get("start_path") or "/").strip() or "/"
+            plan["matrix"] = matrix_rows_from_testcases(case_payloads, default_start=start)
+            plan["case_name"] = title
+            plan["checklist"] = checklist[:20] or list(plan.get("checklist") or [])
+            plan["goal"] = (
+                f"按所选 {len(case_payloads)} 条功能用例完成探索并生成脚本："
+                + "；".join(goal_parts[:5])
+            )
+            plan["_bound_functional_cases"] = True
+            plan["_testcase_ids"] = testcase_ids
+            plan["_single_case"] = False
         else:
             plan = build_plan_from_prompt(prompt=session.prompt, base_url=base_url, llm_cfg=cfg)
+            plan["_bound_functional_cases"] = False
+            plan["_testcase_ids"] = []
+            plan["_single_case"] = False
 
         # Prefer LLM-extracted creds from plan; regex scrape remains a fallback.
         plan_creds = credentials_from_plan(plan)
@@ -1061,20 +1129,12 @@ def execute_session_explore(
         for key, value in prior_plan.items():
             if str(key).startswith("_repair_"):
                 plan[key] = value
-        layout = str(prior_plan.get("_script_layout") or "").strip()
-        if layout not in ("scenario", "cases"):
-            layout = "scenario" if prior_plan.get("_single_case") else "cases"
-        # Bound functional case / scenario layout → one script; cases → matrix split.
-        if session.testcase_id is not None:
-            layout = "scenario"
-            plan["_single_case"] = True
-        elif prior_plan.get("_single_case") or layout == "scenario":
-            layout = "scenario"
-            plan["_single_case"] = True
-        else:
-            layout = "cases"
-            plan["_single_case"] = False
-        plan["_script_layout"] = layout
+        plan.setdefault("_testcase_ids", testcase_ids)
+        plan["_bound_functional_cases"] = bool(testcase_ids) or bool(
+            plan.get("_bound_functional_cases")
+        )
+        # Selected cases / free-text expansion always multi-script path (not single E2E layout).
+        plan["_single_case"] = False
         # Keep explicit empty matrix for explore-first; only normalize when rows exist
         if isinstance(plan.get("matrix"), list) and plan["matrix"]:
             plan = ensure_plan_matrix(plan)
@@ -1094,16 +1154,18 @@ def execute_session_explore(
                 node="plan",
                 message=f"Agent 直跑：按功能用例执行{hint}，不生成脚本",
             )
-        elif plan.get("_single_case"):
+        elif testcase_ids:
+            n = len(testcase_ids)
             checks = plan.get("checklist") if isinstance(plan.get("checklist"), list) else []
             hint = f"；检查点 {len(checks)} 项" if checks else ""
-            bound = "按当前功能用例探索" if session.testcase_id is not None else "按场景脚本探索"
             _emit_commit(
                 db,
                 session,
                 node="plan",
-                message=f"{bound}{hint}，完成后生成一条 UI 脚本",
+                message=f"按所选 {n} 条功能用例探索{hint}，每条生成一条 UI 脚本",
             )
+            if isinstance(plan.get("matrix"), list) and plan["matrix"]:
+                _emit_matrix_summary(db, session, plan)
         elif isinstance(plan.get("matrix"), list) and plan["matrix"]:
             _emit_matrix_summary(db, session, plan)
         else:
@@ -1113,7 +1175,7 @@ def execute_session_explore(
                 db,
                 session,
                 node="plan",
-                message=f"先探索界面{hint}，完成后按用例矩阵拆分多条脚本",
+                message=f"先探索界面{hint}，完成后按测试设计扩展多条脚本",
             )
 
         timeout_ms = int(getattr(env, "default_timeout_ms", None) or 15000)
@@ -1241,21 +1303,11 @@ def execute_session_explore(
                     browser.close()
 
         if _cancelled():
-            if session.status != "error":
-                session.status = "error"
-                session.error_message = MANUAL_STOP_MESSAGE
             session.trace_json = trace
-            _emit_commit(
-                db, session, node="explore", message=MANUAL_STOP_MESSAGE, level="warn"
-            )
-            _finalize_agent_once_on_failure(
-                db, session, status="cancelled", error_message=MANUAL_STOP_MESSAGE
-            )
-            get_event_bus().append(
-                session.thread_id, {"type": "error", "message": MANUAL_STOP_MESSAGE}
+            _settle_explore_failure(
+                db, session, MANUAL_STOP_MESSAGE, stopped=True, node="explore"
             )
             get_event_bus().append(session.thread_id, {"type": "done", "status": "error"})
-            db.commit()
             return
 
         steps = trace_to_ui_steps(trace)
@@ -1285,20 +1337,10 @@ def execute_session_explore(
             script_kind="python",
         )
     except AppError as ex:
-        session.status = "error"
-        session.error_message = ex.message
-        _emit_commit(db, session, node="error", message=ex.message, level="error")
-        get_event_bus().append(session.thread_id, {"type": "error", "message": ex.message})
-        _finalize_agent_once_on_failure(db, session, status="error", error_message=ex.message)
-        db.commit()
+        _settle_explore_failure(db, session, ex.message)
     except Exception as ex:  # noqa: BLE001
         log.exception("ui scenario explore failed id=%s", session_id)
-        session.status = "error"
-        session.error_message = str(ex)
-        _emit_commit(db, session, node="error", message=str(ex), level="error")
-        get_event_bus().append(session.thread_id, {"type": "error", "message": str(ex)})
-        _finalize_agent_once_on_failure(db, session, status="error", error_message=str(ex))
-        db.commit()
+        _settle_explore_failure(db, session, str(ex))
     finally:
         try:
             db.refresh(session)
@@ -1316,6 +1358,63 @@ def _maybe_complete_repair_explore(db: Session, session: UiScenarioAgentSession)
     complete_repair_from_explore(db, session)
 
 
+def _apply_explore_tune(
+    db: Session,
+    session: UiScenarioAgentSession,
+    tune: dict[str, Any],
+) -> None:
+    """Apply optional retune fields before re-explore (env / headed / auth / layout / case)."""
+    if not tune:
+        return
+    plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else {}
+    if "env_id" in tune and tune["env_id"] is not None:
+        env = resolve_env(db, session.project_id, int(tune["env_id"]))
+        session.env_id = env.id
+    if "browser" in tune:
+        browser = (str(tune["browser"] or "")).strip()
+        if browser:
+            session.browser = browser
+    if "testcase_ids" in tune or "testcase_id" in tune:
+        ids: list[int] = []
+        raw_ids = tune.get("testcase_ids")
+        if isinstance(raw_ids, list):
+            for x in raw_ids:
+                try:
+                    ids.append(int(x))
+                except (TypeError, ValueError):
+                    continue
+        elif "testcase_id" in tune:
+            tid = tune["testcase_id"]
+            if tid is not None:
+                try:
+                    ids = [int(tid)]
+                except (TypeError, ValueError):
+                    ids = []
+        # Dedupe
+        seen: set[int] = set()
+        merged: list[int] = []
+        for i in ids:
+            if i not in seen:
+                seen.add(i)
+                merged.append(i)
+        plan["_testcase_ids"] = merged
+        plan["_bound_functional_cases"] = bool(merged)
+        plan["_single_case"] = False
+        session.testcase_id = merged[0] if merged else None
+    if "headed" in tune and tune["headed"] is not None:
+        plan["_headed"] = bool(tune["headed"])
+    if "auth_mode" in tune:
+        plan["_auth_mode"] = normalize_auth_mode(
+            str(tune["auth_mode"]) if tune["auth_mode"] is not None else None
+        )
+    if "account_name" in tune:
+        name = str(tune.get("account_name") or "").strip()
+        plan["_account_name"] = name or None
+    if plan.get("_auth_mode") != "account":
+        plan["_account_name"] = None
+    session.plan_json = plan
+
+
 def apply_user_message(
     db: Session,
     session: UiScenarioAgentSession,
@@ -1325,6 +1424,7 @@ def apply_user_message(
     llm_cfg: LlmRuntime | None = None,
     browser_factory: Callable[[], Any] | None = None,
     enqueue_explore: Callable[[int, str], str | None] | None = None,
+    explore_tune: dict[str, Any] | None = None,
 ) -> UiScenarioAgentSession:
     if session.status not in ("awaiting_confirm", "error", "awaiting_human"):
         raise AppError("bad_request", f"当前状态不可继续对话: {session.status}", status_code=400)
@@ -1355,6 +1455,8 @@ def apply_user_message(
     want_reexplore = from_error or bool(_REEXPLORE_HINT.search(text))
 
     if want_reexplore:
+        if explore_tune:
+            _apply_explore_tune(db, session, explore_tune)
         if from_error and text:
             prev = (session.prompt or "").strip()
             session.prompt = f"{prev}\n{text}".strip() if prev else text
@@ -1451,6 +1553,19 @@ def stop_session(db: Session, session: UiScenarioAgentSession) -> UiScenarioAgen
 
     db.refresh(session)
     return session
+
+
+def _manual_case_id_for_script(
+    case_meta: dict[str, Any],
+    fallback: int | None,
+) -> int | None:
+    mid = case_meta.get("manual_case_id")
+    if mid is None:
+        return fallback
+    try:
+        return int(mid)
+    except (TypeError, ValueError):
+        return fallback
 
 
 def confirm_session(
@@ -1562,7 +1677,7 @@ def confirm_session(
             # Do not invent case variables; user may set them later on the case form.
             variables_json=None,
             auth_mode=plan_auth_mode(plan if isinstance(plan, dict) else None),
-            manual_case_id=session.testcase_id,
+            manual_case_id=_manual_case_id_for_script(c, session.testcase_id),
             status=case_status if case_status in ("draft", "ready") else "ready",
             creator_id=user_id or session.user_id,
         )
@@ -1719,6 +1834,11 @@ def enqueue_session_trial_run(
         "script": code,
         "is_login": is_login,
         "needs_auth": needs_auth,
+        "failure": None,
+        "repair_attempts": 0,
+        "repair_status": None,
+        "repair_requested": False,
+        "step_results": [],
     }
     session.plan_json = plan
     session.dry_run_status = "running"
@@ -1756,6 +1876,75 @@ def enqueue_session_trial_run(
         db.commit()
     db.refresh(session)
     return session
+
+
+def enqueue_session_trial_repair(
+    db: Session,
+    session: UiScenarioAgentSession,
+    *,
+    enqueue: Callable[[int, str], str | None] | None = None,
+) -> UiScenarioAgentSession:
+    """Request one user-confirmed AI repair followed by a rerun."""
+    if session.dry_run_status not in ("failed", "error"):
+        raise AppError("bad_request", "只有试跑失败后才能触发 AI 修复", status_code=400)
+    plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else {}
+    trial = dict(plan.get("_trial")) if isinstance(plan.get("_trial"), dict) else {}
+    if not isinstance(trial.get("failure"), dict):
+        raise AppError("bad_request", "缺少试跑失败现场，无法进行 AI 修复", status_code=400)
+    attempts = int(trial.get("repair_attempts") or 0)
+    if attempts >= TRIAL_REPAIR_MAX:
+        raise AppError(
+            "bad_request",
+            f"AI 修复已达到 {TRIAL_REPAIR_MAX} 轮上限",
+            status_code=400,
+        )
+    if not is_runnable_ui_script(str(trial.get("script") or "")):
+        raise AppError("bad_request", "当前没有可修复的试跑脚本", status_code=400)
+    trial["repair_requested"] = True
+    trial["repair_status"] = "running"
+    trial["step_results"] = []
+    plan["_trial"] = trial
+    session.plan_json = plan
+    session.dry_run_status = "running"
+    session.dry_run_error = ""
+    _emit(session, node="trial", message=f"开始第 {attempts + 1} 轮 AI 修复并重跑…")
+    event = {
+        "type": "trial_repair_start",
+        "case_id": str(trial.get("case_id") or ""),
+        "attempt": attempts + 1,
+    }
+    _persist_event(session, event)
+    get_event_bus().append(session.thread_id, event)
+    db.commit()
+
+    env = resolve_env(db, session.project_id, session.env_id)
+    queue = env.queue_name or "ui"
+    if enqueue is not None:
+        task_id = enqueue(session.id, queue)
+    else:
+        from app.tasks.ui_automation.run_ui_scenario_agent import enqueue_ui_scenario_agent_trial
+
+        task_id = enqueue_ui_scenario_agent_trial(session.id, queue=queue)
+    if task_id:
+        session.celery_task_id = task_id
+        db.commit()
+    db.refresh(session)
+    return session
+
+
+def _trial_failure_context(row: dict[str, Any] | None, error: str = "") -> dict[str, Any]:
+    item = row if isinstance(row, dict) else {}
+    detail = item.get("detail_json") if isinstance(item.get("detail_json"), dict) else {}
+    return {
+        "error_message": str(item.get("error_message") or error or "")[:2000],
+        "selector": str(item.get("selector") or "")[:1000],
+        "failure_url": str(
+            item.get("failure_url") or detail.get("failure_url") or detail.get("url") or ""
+        )[:2000],
+        "failure_snapshot": str(
+            item.get("failure_snapshot") or detail.get("failure_snapshot") or ""
+        )[:8000],
+    }
 
 
 def execute_session_trial_run(db: Session, session_id: int) -> None:
@@ -1809,6 +1998,23 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
     )
 
     get_event_bus().replace(session.thread_id, list(session.events_json or []))
+    trial_steps: list[dict[str, Any]] = []
+    trial_phase = {"value": "login" if is_login else "business"}
+
+    def _compact_trial_step(row: dict[str, Any], *, phase: str) -> dict[str, Any]:
+        detail = row.get("detail_json") if isinstance(row.get("detail_json"), dict) else {}
+        url = str(detail.get("url") or row.get("failure_url") or "").strip()
+        return {
+            "phase": phase,
+            "order": int(row.get("order") or 0),
+            "action": str(row.get("action") or "script")[:100],
+            "selector": str(row.get("selector") or "")[:1000],
+            "status": str(row.get("status") or "error")[:20],
+            "duration_ms": row.get("duration_ms"),
+            "error_message": str(row.get("error_message") or "")[:2000],
+            "screenshot_key": str(row.get("screenshot_key") or "")[:1024],
+            "url": url[:2000],
+        }
 
     def _finish_trial(
         *,
@@ -1817,16 +2023,24 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
         steps: int = 0,
         level: str = "info",
         assistant: str = "",
+        failure: dict[str, Any] | None = None,
     ) -> None:
+        recorded_steps = len(trial_steps) if trial_steps else steps
         session.dry_run_status = status
         session.dry_run_error = error
         plan["_trial"] = {
             **trial,
             "status": status,
             "error": error,
-            "steps": steps,
+            "steps": recorded_steps,
             "is_login": is_login,
             "needs_auth": needs_auth,
+            "failure": failure or None,
+            "repair_requested": False,
+            "step_results": list(trial_steps),
+            "repair_status": "passed" if status == "passed" and trial.get("repair_requested") else (
+                "failed" if trial.get("repair_requested") and status in ("failed", "error") else trial.get("repair_status")
+            ),
         }
         session.plan_json = plan
         msg = assistant or (
@@ -1837,6 +2051,7 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
             "type": "trial_done",
             "status": status,
             "case_id": cid,
+            "steps": recorded_steps,
             **({"error": error} if error else {}),
         }
         _persist_event(session, done_ev)
@@ -1846,11 +2061,96 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
         db.commit()
 
     def _failed_steps(step_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [
-            r
-            for r in step_rows
-            if isinstance(r, dict) and str(r.get("status") or "") in ("failed", "error")
-        ]
+        bad: list[dict[str, Any]] = []
+        for index, row in enumerate(step_rows):
+            if not isinstance(row, dict):
+                bad.append(
+                    {
+                        "action": "script",
+                        "status": "error",
+                        "error_message": f"试跑返回了无效步骤（index={index}）",
+                    }
+                )
+                continue
+            if str(row.get("status") or "").strip().lower() != "passed":
+                bad.append(row)
+        return bad
+
+    def _set_repair_candidate(repaired: str) -> None:
+        nonlocal code, trial, plan
+        code = repaired
+        trial = {**trial, "script": repaired}
+        plan["_trial"] = trial
+        session.plan_json = plan
+        db.commit()
+
+    def _commit_repaired_script(repaired: str) -> None:
+        nonlocal plan
+        scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
+        updated: list[Any] = []
+        matched = False
+        for item in scripts:
+            if isinstance(item, dict) and str(item.get("id") or "") == cid:
+                updated.append({**item, "code": repaired})
+                matched = True
+            else:
+                updated.append(item)
+        if matched:
+            plan["case_scripts"] = updated
+        session.playwright_code = repaired
+        session.plan_json = plan
+        db.commit()
+
+    from app.services.ui_automation.ui_codegen_agents import (
+        repair_trial_script,
+        script_semantic_issues,
+    )
+
+    if trial.get("repair_requested"):
+        attempts = int(trial.get("repair_attempts") or 0) + 1
+        trial["repair_attempts"] = attempts
+        trial["repair_status"] = "running"
+        failure = trial.get("failure") if isinstance(trial.get("failure"), dict) else {}
+        creds = merge_credentials(
+            session.credentials_json if isinstance(session.credentials_json, dict) else None
+        )
+        repaired, repair_issues = repair_trial_script(
+            script=code,
+            row=case_meta,
+            failure=failure,
+            llm=get_llm_runtime(db),
+            credentials=list(creds.values()),
+        )
+        if repair_issues:
+            error = "AI 修复未通过校验：" + "；".join(repair_issues)
+            _finish_trial(
+                status="failed",
+                error=error,
+                level="error",
+                assistant=f"第 {attempts} 轮 AI 修复失败：{error}",
+                failure=_trial_failure_context(failure, error),
+            )
+            return
+        _set_repair_candidate(repaired)
+        _emit_commit(
+            db,
+            session,
+            node="trial",
+            message=f"第 {attempts} 轮 AI 修复完成，开始重新试跑…",
+        )
+
+    semantic_issues = script_semantic_issues(code, case_meta)
+    if semantic_issues:
+        error = "脚本语义校验未通过：" + "；".join(semantic_issues)
+        failure = _trial_failure_context(None, error)
+        _finish_trial(
+            status="failed",
+            error=error,
+            level="error",
+            assistant=f"试跑 {cid} 未通过：{error}",
+            failure=failure,
+        )
+        return
 
     try:
         env = resolve_env(db, session.project_id, session.env_id)
@@ -1880,6 +2180,36 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
                 return
             _emit_commit(db, session, node="trial", message=text[:2000])
 
+        def _save_trial_screenshot(data: bytes, filename: str) -> str:
+            from app.services.file_storage import save_ui_explore_screenshot
+
+            phase = trial_phase["value"]
+            stored_name = f"trial_{cid}_{phase}_{filename}"
+            key, _ = save_ui_explore_screenshot(
+                session.project_id,
+                session.id,
+                stored_name,
+                data,
+            )
+            return key
+
+        def _on_trial_step(row: dict[str, Any]) -> None:
+            compact = _compact_trial_step(row, phase=trial_phase["value"])
+            trial_steps.append(compact)
+            event = {
+                "type": "trial_step",
+                "case_id": cid,
+                **compact,
+                "data": (
+                    {"screenshot_key": compact["screenshot_key"]}
+                    if compact["screenshot_key"]
+                    else {}
+                ),
+            }
+            _persist_event(session, event)
+            get_event_bus().append(session.thread_id, event)
+            db.commit()
+
         run_kwargs: dict[str, Any] = {
             "base_url": base_url,
             "ctx": ctx,
@@ -1890,6 +2220,8 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
             "extra_http_headers": browser_auth.extra_http_headers,
             "local_storage": browser_auth.local_storage,
             "on_log": _on_log,
+            "screenshot_saver": _save_trial_screenshot,
+            "on_step": _on_trial_step,
         }
 
         storage_state_path: str | None = None
@@ -1902,12 +2234,43 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
             storage_state_path = _trial_auth_path_from_plan(plan)
             if not storage_state_path:
                 storage_state_path = browser_auth.materialize_storage_path()
-            if not storage_state_path:
+            if browser_auth.mode == "account" and browser_auth.account_name:
+                plan["_auth_mode"] = "account"
+                plan["_account_name"] = browser_auth.account_name
+                session.plan_json = plan
+            injected_auth = browser_auth_satisfies_business(browser_auth)
+            if (
+                not storage_state_path
+                and not injected_auth
+                and browser_auth.account_selection_required
+            ):
+                names = "、".join(browser_auth.available_accounts)
+                raise AppError(
+                    "bad_request",
+                    f"环境中有多个已采集登录态的账号（{names}），请先选择本次试跑使用的账号",
+                    status_code=400,
+                )
+            explicit_account = plan_auth_mode(plan) == "account"
+            if (
+                not storage_state_path
+                and not injected_auth
+                and explicit_account
+                and str(plan.get("_account_name") or "").strip()
+            ):
+                raise AppError(
+                    "bad_request",
+                    f"账号「{plan.get('_account_name')}」尚未采集 storageState，请在 UI 环境中重新采集登录态",
+                    status_code=400,
+                )
+            if not storage_state_path and not injected_auth:
                 login_row = _find_login_case_script(plan)
                 if login_row is None:
                     raise AppError(
                         "bad_request",
-                        "业务用例需要登录态：请先试跑登录用例，或在环境中配置账号 storageState",
+                        (
+                            "业务用例需要登录态，但环境没有可用的 Token 注入或账号 storageState，"
+                            "且当前结果中没有可执行的登录用例"
+                        ),
                         status_code=400,
                     )
                 login_cid = str(login_row.get("id") or "TC-01")
@@ -1918,6 +2281,7 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
                     node="trial",
                     message=f"业务用例需要登录态，先试跑 {login_cid}…",
                 )
+                trial_phase["value"] = "login"
                 login_steps = execute_ui_script(
                     script=login_code,
                     storage_state_path=None,
@@ -1935,6 +2299,7 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
                         steps=len(login_steps),
                         level="error",
                         assistant=f"先跑登录 {login_cid} 未通过：{err}",
+                        failure=_trial_failure_context(last, err),
                     )
                     return
                 if not auth_path.is_file():
@@ -1948,31 +2313,57 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
                 db.commit()
                 storage_state_path = str(auth_path)
 
+        trial_phase["value"] = "login" if is_login else "business"
         step_rows = execute_ui_script(
             script=code,
             storage_state_path=storage_state_path,
             save_storage_state_path=save_storage_state_path,
             **run_kwargs,
         )
+        if not step_rows:
+            err = "试跑未返回任何执行步骤，不能判定为通过"
+            _finish_trial(
+                status="error",
+                error=err,
+                level="error",
+                assistant=f"试跑 {cid} 未通过：{err}",
+                failure=_trial_failure_context(None, err),
+            )
+            return
         bad = _failed_steps(step_rows)
         if bad:
             last = bad[-1]
-            err = str(last.get("error_message") or last.get("status") or "试跑失败")
-            status = "failed" if str(last.get("status")) == "failed" else "error"
+            raw_status = str(last.get("status") or "").strip().lower()
+            err = str(
+                last.get("error_message")
+                or (f"步骤状态异常：{raw_status}" if raw_status else "步骤缺少执行状态")
+            )
+            status = "failed" if raw_status in ("fail", "failure", "failed") else "error"
             _finish_trial(
                 status=status,
                 error=err,
                 steps=len(step_rows),
                 level="error",
-                assistant=f"试跑 {cid} 未通过：{err}",
+                assistant=(
+                    f"AI 修复后试跑 {cid} 仍未通过：{err}"
+                    if trial.get("repair_requested")
+                    else f"试跑 {cid} 未通过：{err}"
+                ),
+                failure=_trial_failure_context(last, err),
             )
         else:
             if is_login and auth_path.is_file():
                 plan["_trial_auth"] = {"path": str(auth_path), "from_case": cid}
+            if trial.get("repair_requested"):
+                _commit_repaired_script(code)
             _finish_trial(
                 status="passed",
                 steps=len(step_rows),
-                assistant=f"试跑 {cid} 通过。",
+                assistant=(
+                    f"AI 修复后试跑 {cid} 通过，已回写修复脚本。"
+                    if trial.get("repair_requested")
+                    else f"试跑 {cid} 通过。"
+                ),
             )
     except AppError as ex:
         _finish_trial(
@@ -1980,6 +2371,7 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
             error=ex.message,
             level="error",
             assistant=f"试跑失败：{ex.message}",
+            failure=_trial_failure_context(None, ex.message),
         )
     except Exception as ex:  # noqa: BLE001
         log.exception("ui scenario trial failed id=%s", session_id)
@@ -1988,5 +2380,6 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
             error=str(ex),
             level="error",
             assistant=f"试跑出错：{ex}",
+            failure=_trial_failure_context(None, str(ex)),
         )
 

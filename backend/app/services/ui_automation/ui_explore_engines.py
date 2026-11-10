@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 from typing import Any
 
+from app.config import settings
 from app.services.ai.effective_ai_settings import LlmRuntime, MidsceneRuntime
 from app.services.ui_automation.node_ui_runner import explore_with_midscene
 from app.services.ui_automation.ui_cli_explorer import (
@@ -15,10 +17,12 @@ from app.services.ui_automation.ui_cli_explorer import (
 from app.services.ui_automation.ui_explore_report import (
     _skeleton_steps_for_row,
     bind_trace_to_matrix,
-    derive_matrix_from_explore,
+    count_test_design_fields,
     ensure_plan_matrix,
+    expand_cases_from_test_design,
     hydrate_matrix_from_trace,
 )
+from app.services.ui_automation.ui_codegen_agents import design_cases, run_codegen_pipeline
 from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_EXPLORE_POLICY
 from app.services.ui_automation.ui_node_script import (
     _assert_statements,
@@ -31,6 +35,7 @@ from app.services.ui_automation.ui_node_script import (
 )
 
 ENGINES = ("playwright", "midscene")
+log = logging.getLogger(__name__)
 
 
 def merge_explore_ctx(
@@ -175,15 +180,14 @@ def run_playwright_cli_engine(
 ) -> tuple[list[dict[str, Any]], str]:
     """Explore with playwright-cli; captcha via Midscene aiQuery then CLI fill.
 
-    Explore-first: empty plan.matrix → explore by goal/checklist, then derive multi-case scripts.
+    Bound functional cases: preset matrix → explore → hydrate → one script per case.
+    Free text: explore by goal/checklist, then expand_cases_from_test_design.
     """
     explore_ctx = merge_explore_ctx(ctx, username=username, password=password)
     incoming = dict(plan or {})
     single_case = bool(incoming.get("_single_case"))
     has_preset_matrix = (
-        not single_case
-        and isinstance(incoming.get("matrix"), list)
-        and bool(incoming["matrix"])
+        isinstance(incoming.get("matrix"), list) and bool(incoming["matrix"])
     )
     plan_obj = ensure_plan_matrix(incoming, synthesize_if_empty=has_preset_matrix)
     if not has_preset_matrix:
@@ -209,16 +213,14 @@ def run_playwright_cli_engine(
                 db.close()
         except Exception:  # noqa: BLE001
             mid_cfg = None
-    script_layout = str(incoming.get("_script_layout") or "").strip()
-    if script_layout not in ("scenario", "cases"):
-        script_layout = "scenario" if single_case else "cases"
+    bound_cases = bool(incoming.get("_bound_functional_cases")) or has_preset_matrix
     if on_log is not None:
-        if single_case or script_layout == "scenario":
-            mode = "场景脚本"
-        elif not has_preset_matrix:
-            mode = "用例矩阵（先探索后拆）"
+        if single_case:
+            mode = "单脚本"
+        elif bound_cases:
+            mode = "按功能用例生成"
         else:
-            mode = "矩阵驱动"
+            mode = "探索后按测试设计扩展"
         on_log(
             f"开始 LangGraph + Playwright CLI 探索（{mode}）"
             + (
@@ -301,19 +303,34 @@ def run_playwright_cli_engine(
                 "is_login": False,
             }
         ]
-    elif not raw_matrix:
+    elif not bound_cases:
         if on_log is not None:
-            on_log("探索完成，正在根据轨迹拆分多条用例脚本…")
+            on_log("探索完成，正在按测试设计扩展多条用例脚本…")
         checklist = plan_obj.get("checklist") if isinstance(plan_obj.get("checklist"), list) else []
-        matrix = derive_matrix_from_explore(
-            prompt=str((plan or {}).get("user_prompt") or explore_goal or goal or ""),
-            goal=explore_goal or goal or "",
-            trace=trace,
-            llm=llm,
-            start_path=start_path or str(plan_obj.get("start_path") or "/"),
-            checklist=[str(x) for x in checklist],
-            case_name=str(plan_obj.get("case_name") or "") or None,
-        )
+        matrix = []
+        if isinstance(llm, LlmRuntime):
+            try:
+                matrix = design_cases(
+                    prompt=str((plan or {}).get("user_prompt") or explore_goal or goal or ""),
+                    goal=explore_goal or goal or "",
+                    trace=trace,
+                    llm=llm,
+                    start_path=start_path or str(plan_obj.get("start_path") or "/"),
+                    checklist=[str(x) for x in checklist],
+                    case_name=str(plan_obj.get("case_name") or "") or None,
+                )
+            except Exception as ex:  # noqa: BLE001
+                log.warning("CaseDesigner failed, using legacy design: %s", ex)
+        if not matrix:
+            matrix = expand_cases_from_test_design(
+                prompt=str((plan or {}).get("user_prompt") or explore_goal or goal or ""),
+                goal=explore_goal or goal or "",
+                trace=trace,
+                llm=None,
+                start_path=start_path or str(plan_obj.get("start_path") or "/"),
+                checklist=[str(x) for x in checklist],
+                case_name=str(plan_obj.get("case_name") or "") or None,
+            )
         case_scripts = matrix_to_case_scripts(
             matrix,
             ctx=explore_ctx,
@@ -321,6 +338,15 @@ def run_playwright_cli_engine(
             password=password,
             start_path=start_path or "/",
         )
+        if on_log is not None:
+            ready_count = sum(
+                1 for item in case_scripts if item.get("ready") and item.get("code")
+            )
+            on_log(
+                "测试设计扩展完成："
+                f"识别字段 {count_test_design_fields(trace)} 个，"
+                f"生成用例 {len(matrix)} 条，可执行脚本 {ready_count} 条"
+            )
     else:
         matrix = hydrate_matrix_from_trace(raw_matrix, trace)
         # Fallback to step-wise bind when hydrate left nothing ready but trace exists
@@ -333,14 +359,37 @@ def run_playwright_cli_engine(
             password=password,
             start_path=start_path or "/",
         )
+    if isinstance(llm, LlmRuntime):
+        try:
+            case_scripts, generated_auth_path = run_codegen_pipeline(
+                matrix=matrix,
+                trace=trace,
+                llm=llm,
+                base_url=base_url,
+                ctx=explore_ctx,
+                browser_name="chromium",
+                timeout_ms=timeout_ms,
+                storage_state_path=storage_state if isinstance(storage_state, str) else None,
+                extra_http_headers=extra_http_headers,
+                local_storage=local_storage,
+                verify=bool(settings.ui_codegen_verify),
+                max_repair=int(settings.ui_codegen_max_repair),
+                on_log=on_log,
+                should_cancel=should_cancel,
+            )
+            if generated_auth_path and isinstance(plan, dict):
+                plan["_trial_auth"] = {"path": generated_auth_path, "from_case": "codegen"}
+        except Exception as ex:  # noqa: BLE001
+            log.exception("UI codegen pipeline failed; keeping template scripts: %s", ex)
+            if on_log is not None:
+                on_log(f"subagent 代码生成失败，已回退模板脚本：{ex}")
     plan_obj["matrix"] = matrix
     plan_obj["case_scripts"] = case_scripts
-    plan_obj["_script_layout"] = script_layout
     if isinstance(plan, dict):
         plan["matrix"] = matrix
         plan["case_scripts"] = case_scripts
         plan["_single_case"] = single_case
-        plan["_script_layout"] = script_layout
+        plan["_bound_functional_cases"] = bound_cases
         plan["_explore_finish_reason"] = finish_reason or plan.get("_explore_finish_reason") or ""
 
     ready_codes = [c.get("code") or "" for c in case_scripts if c.get("ready") and (c.get("code") or "").strip()]
@@ -386,10 +435,12 @@ def run_playwright_cli_engine(
         n_ready = sum(1 for c in case_scripts if c.get("ready") and c.get("code"))
         mid_dup = "；已拦截重复 midscene 空转" if finish_reason == REPEATED_MIDSCENE_NOOP else ""
         split_hint = ""
-        if single_case or script_layout == "scenario":
-            split_hint = "（场景脚本）"
-        elif not has_preset_matrix and n_ready:
-            split_hint = "（用例矩阵拆分）"
+        if single_case:
+            split_hint = "（单脚本）"
+        elif bound_cases:
+            split_hint = "（按功能用例）"
+        elif n_ready:
+            split_hint = "（测试设计扩展）"
         on_log(
             f"Playwright CLI 探索完成，{len(annotated)} 步；"
             f"已生成 {n_ready}/{len(case_scripts) or n_ready} 条用例脚本"

@@ -12,7 +12,9 @@ from langgraph.graph import END, START, StateGraph
 from app.services.ai.effective_ai_settings import LlmRuntime
 from app.services.ui_automation.playwright_cli_session import (
     PlaywrightCliSession,
+    is_element_ref,
     join_explore_url,
+    normalize_ref,
     unique_session_name,
 )
 from app.services.ui_automation.ui_ai_explorer import decide_next_action
@@ -25,12 +27,16 @@ from app.services.ui_automation.ui_cli_explorer import (
     apply_cli_decision,
     assert_targets_problem_text,
     compile_cli_trace_script,
-    format_cli_action_log,
     format_snapshot_action_candidates,
+    force_click_submit,
     last_trace_action_kind,
     midscene_noop_fingerprint,
+    modal_intercept_nudge,
+    ref_in_dialog_scope,
+    resolve_named_control_ref,
     retry_captcha_after_failure,
     snapshot_has_captcha_error,
+    snapshot_has_open_dialog,
     snapshot_has_problem_hint,
     trace_has_midscene_fingerprint,
 )
@@ -51,6 +57,27 @@ _PROBLEM_MUST_FILL_NUDGE = (
 MANUAL_STOP_MESSAGE = "已手动停止探索"
 
 log = logging.getLogger(__name__)
+
+
+def _snapshot_observation(before: str, after: str, *, url: str) -> dict[str, Any]:
+    """Keep a compact, grounded post-action observation for later code generation."""
+    before_lines = {line.strip() for line in (before or "").splitlines() if line.strip()}
+    appeared: list[str] = []
+    for raw in (after or "").splitlines():
+        line = raw.strip()
+        if not line or line in before_lines or line in appeared:
+            continue
+        # Snapshot lines can contain large attribute dumps; assertions need visible labels/text.
+        if len(line) > 240:
+            line = line[:240]
+        appeared.append(line)
+        if len(appeared) >= 15:
+            break
+    return {
+        "url_after": url,
+        "new_text": appeared,
+        "dialog_open": snapshot_has_open_dialog(after or ""),
+    }
 
 
 class UiExploreState(TypedDict, total=False):
@@ -78,6 +105,9 @@ class UiExploreState(TypedDict, total=False):
     same_assert_streak: int
     problem_assert_rejects: int
     active_case_index: int
+    filled_refs: list[str]
+    pending_dialog_submit: dict[str, Any]
+    pending_dialog_misses: int
 
 
 def _matrix_rows(plan: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -261,6 +291,9 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             "finished": False,
             "cancelled": False,
             "error": "",
+            "filled_refs": [],
+            "pending_dialog_submit": {},
+            "pending_dialog_misses": 0,
         }
 
     def take_snapshot(state: UiExploreState) -> dict[str, Any]:
@@ -270,8 +303,75 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             return {"cancelled": True, "finished": True}
         snap = rt.cli.snapshot()
         _log(rt, snapshot_log_preview(snap, url=str(state.get("url") or "")))
+        trace = list(state.get("trace") or [])
+        fill_nudge = ""
+        if trace:
+            last = dict(trace[-1])
+            if not isinstance(last.get("observe"), dict):
+                last["observe"] = _snapshot_observation(
+                    str(state.get("snapshot") or ""),
+                    snap,
+                    url=str(state.get("url") or ""),
+                )
+            if (
+                str(last.get("kind") or last.get("action") or "").strip() == "fill"
+                and last.get("status") == "ok"
+                and str(last.get("value") or "") != ""
+            ):
+                reader = getattr(rt.cli, "read_form_control_value", None)
+                observed = None
+                if callable(reader):
+                    try:
+                        value = reader(
+                            role=str(last.get("role") or ""),
+                            name=str(last.get("name") or ""),
+                            placeholder=str(last.get("placeholder") or ""),
+                        )
+                        if isinstance(value, str):
+                            observed = value
+                    except Exception:  # noqa: BLE001
+                        observed = None
+                expected = str(last.get("value") or "")
+                snapshot_value_evidence = len(expected) >= 2 and any(
+                    marker in snap
+                    for marker in (
+                        f'"{expected}"',
+                        f": {expected}",
+                        f"value={expected}",
+                        f'value="{expected}"',
+                    )
+                )
+                observe = dict(last.get("observe") or {})
+                fill_verified = (
+                    observed == expected
+                    if observed is not None
+                    else (True if snapshot_value_evidence else None)
+                )
+                observe["fill_verified"] = fill_verified
+                last["observe"] = observe
+                if observed is not None and observed != expected:
+                    last["status"] = "error"
+                    last["error"] = "fill_value_mismatch"
+                    fill_nudge = (
+                        "上一步 fill 后字段值未生效。请根据最新 snapshot 重新定位该输入框并 fill；"
+                        "禁止提交或重新点击背景打开按钮。"
+                    )
+                    _log(rt, "LangGraph：fill 后校验失败，字段值未生效")
+                trace[-1] = last
         if not snapshot_has_captcha_error(snap):
-            return {"snapshot": snap[:14000]}
+            out: dict[str, Any] = {"snapshot": snap[:14000], "trace": trace}
+            pending_submit = dict(state.get("pending_dialog_submit") or {})
+            if (
+                pending_submit
+                and trace
+                and (trace[-1].get("observe") or {}).get("fill_verified") is True
+            ):
+                pending_submit["_verified"] = True
+                out["pending_dialog_submit"] = pending_submit
+            if fill_nudge:
+                out["midscene_nudge"] = fill_nudge
+                out["pending_dialog_submit"] = {}
+            return out
 
         rt.captcha_fail_count = int(rt.captcha_fail_count or 0) + 1
         n = rt.captcha_fail_count
@@ -304,7 +404,6 @@ def build_ui_explore_graph(rt: ExploreRuntime):
                     }
                 ]
             case_id = _active_case_id(state)
-            trace = list(state.get("trace") or [])
             for row in rows:
                 tagged = _tag_case(row, case_id)
                 trace.append(tagged)
@@ -390,8 +489,46 @@ def build_ui_explore_graph(rt: ExploreRuntime):
         idx = int(state.get("active_case_index") or 0)
         plan = _plan_for_case(dict(state.get("plan") or {}), idx)
         case_id = _active_case_id({**state, "plan": plan, "active_case_index": idx})
+        filled_refs = [
+            str(ref).strip()
+            for ref in (state.get("filled_refs") or [])
+            if str(ref).strip()
+        ]
+        if filled_refs:
+            plan = {**plan, "_filled_refs": filled_refs}
         nudge = str(state.get("midscene_nudge") or "")
         snap = str(state.get("snapshot") or "")
+        pending_submit = dict(state.get("pending_dialog_submit") or {})
+        pending_misses = int(state.get("pending_dialog_misses") or 0)
+        if pending_submit:
+            pending_ref = str(pending_submit.get("selector") or "").strip()
+            pending_name = str(pending_submit.get("name") or "").strip()
+            pending_role = str(pending_submit.get("role") or "button").strip()
+            resolved_ref = resolve_named_control_ref(
+                snap,
+                role=pending_role,
+                name=pending_name,
+            )
+            if resolved_ref:
+                pending_submit["selector"] = resolved_ref
+                pending_ref = resolved_ref
+            if pending_ref and f"[ref={pending_ref}]" not in snap:
+                pending_misses += 1
+                if pending_misses <= 1:
+                    _log(rt, "LangGraph：fill 后弹窗控件暂未出现在快照中，重新观察")
+                    return {
+                        "plan": plan,
+                        "decision": {},
+                        "skip_act": True,
+                        "pending_dialog_submit": pending_submit,
+                        "pending_dialog_misses": pending_misses,
+                        "midscene_nudge": (
+                            "刚完成弹窗字段 fill，等待确认弹窗状态；"
+                            "禁止点击背景打开按钮。"
+                        ),
+                    }
+                pending_submit = {}
+                pending_misses = 0
         last_kind = last_trace_action_kind(list(state.get("trace") or []))
         # Problem state after click/assert → force react (not pure observation)
         if (
@@ -401,6 +538,16 @@ def build_ui_explore_graph(rt: ExploreRuntime):
         ):
             nudge = PROBLEM_REACT_NUDGE
             _log(rt, "LangGraph：检测到问题/校验提示，注入纠偏 nudge")
+        # Open dialog → always inject scoped candidates (not only on stuck)
+        if snapshot_has_open_dialog(snap):
+            dialog_cand = format_snapshot_action_candidates(snap)
+            if dialog_cand:
+                dialog_nudge = (
+                    "弹窗已打开：禁止再点背景打开按钮；请 fill 弹窗内字段或 click 弹窗内确认。\n"
+                    + dialog_cand
+                )
+                nudge = f"{nudge}\n{dialog_nudge}".strip() if nudge else dialog_nudge
+                _log(rt, "LangGraph：检测到开放弹窗，注入弹窗内候选控件")
         if nudge:
             plan = {**plan, "_explore_nudge": nudge}
         try:
@@ -443,11 +590,26 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             }
         if not str(decision.get("case_id") or "").strip():
             decision = {**decision, "case_id": case_id}
+        if pending_submit and pending_submit.get("_verified"):
+            chosen = str(decision.get("selector") or "").strip()
+            wanted = str(pending_submit.get("selector") or "").strip()
+            if str(decision.get("action") or "") != "click" or chosen != wanted:
+                decision = {
+                    key: value
+                    for key, value in pending_submit.items()
+                    if not str(key).startswith("_")
+                }
+                decision["case_id"] = case_id
+                _log(rt, "LangGraph：fill 已成功，优先点击弹窗内提交按钮")
         action = str(decision.get("action") or "done").strip()
+        # Short decide line only — apply_cli_decision logs the full locator on success.
+        sel = str(decision.get("selector") or "").strip()
+        reason = str(decision.get("reason") or "").strip()
         _log(
             rt,
-            "LangGraph：decide "
-            + format_cli_action_log(action, decision, ctx=dict(state.get("ctx") or {})),
+            f"LangGraph：decide 用例 {case_id} · {action}"
+            + (f" · sel={sel}" if sel else "")
+            + (f" · reason={reason[:80]}" if reason else ""),
         )
         if action == "done":
             item = _tag_case(
@@ -717,6 +879,9 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             "last_assert_key": assert_key if action in ("assert_visible", "assert_text") else "",
             "same_assert_streak": assert_streak if action in ("assert_visible", "assert_text") else 0,
             "problem_assert_rejects": problem_rejects,
+            "filled_refs": filled_refs,
+            "pending_dialog_submit": pending_submit,
+            "pending_dialog_misses": pending_misses,
         }
         if stuck_nudge:
             out["midscene_nudge"] = stuck_nudge
@@ -735,6 +900,63 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             decision = {**decision, "case_id": case_id}
         trace = list(state.get("trace") or [])
         url = str(state.get("url") or "")
+        snap = str(state.get("snapshot") or "")
+        action = str(decision.get("action") or "").strip().lower()
+        sel = str(decision.get("selector") or "").strip()
+        pending_submit = dict(state.get("pending_dialog_submit") or {})
+        pending_ref = str(pending_submit.get("selector") or "").strip()
+        if (
+            pending_submit
+            and action == "click"
+            and sel != pending_ref
+        ):
+            _log(rt, "LangGraph：fill 后待提交，跳过背景操作并保持弹窗上下文")
+            return {
+                "trace": trace,
+                "url": url,
+                "error": "",
+                "decision": {},
+                "skip_act": True,
+                "midscene_nudge": (
+                    "弹窗字段已填写，下一步只能点击弹窗内提交按钮；"
+                    "禁止重新点击背景打开按钮。"
+                ),
+            }
+        # Pre-act: dialog open + click/fill ref outside dialog → skip (avoid 5s intercept timeout)
+        if (
+            action in ("click", "fill")
+            and snapshot_has_open_dialog(snap)
+            and is_element_ref(sel)
+        ):
+            try:
+                ref = normalize_ref(sel)
+            except ValueError:
+                ref = sel
+            if not ref_in_dialog_scope(snap, ref):
+                _log(
+                    rt,
+                    f"LangGraph：弹窗已开，跳过背景 {action}（{ref}）；引导操作弹窗内控件",
+                )
+                item = _tag_case(
+                    {
+                        **decision,
+                        "kind": action,
+                        "status": "skipped",
+                        "error": "dialog_open_background_ref",
+                        "driver": "playwright",
+                    },
+                    case_id,
+                )
+                trace.append(item)
+                _note(rt, item)
+                return {
+                    "trace": trace,
+                    "url": url,
+                    "error": "",
+                    "decision": {},
+                    "skip_act": True,
+                    "midscene_nudge": modal_intercept_nudge(snap),
+                }
         fp = midscene_noop_fingerprint(decision)
         already = bool(fp and trace_has_midscene_fingerprint(trace, fp))
         if already:
@@ -768,15 +990,25 @@ def build_ui_explore_graph(rt: ExploreRuntime):
             trace.append(item)
             _note(rt, item)
             _log(rt, f"LangGraph：操作失败 {ex}；继续探索")
+            err_text = str(ex)
+            low = err_text.lower()
+            if (
+                "intercepts pointer events" in low
+                or "ant-modal" in low
+                or snapshot_has_open_dialog(snap)
+            ):
+                nudge = modal_intercept_nudge(snap, error=err_text)
+            else:
+                nudge = (
+                    f"上一步操作失败（{err_text[:120]}）。"
+                    "请根据最新 snapshot 换其它 ref/role+name；"
+                    f"仅当无可用控件信息（canvas/纯图片）时才设 driver={rt.agent_driver or 'midscene'}，继续目标。"
+                )
             return {
                 "trace": trace,
                 "url": url,
                 "error": "",
-                "midscene_nudge": (
-                    f"上一步操作失败（{str(ex)[:120]}）。"
-                    "请根据最新 snapshot 换其它 ref/role+name；"
-                    f"仅当无可用控件信息（canvas/纯图片）时才设 driver={rt.agent_driver or 'midscene'}，继续目标。"
-                ),
+                "midscene_nudge": nudge,
             }
         act_name = str(decision.get("action") or "act").strip() or "act"
         shot_key = _screenshot(
@@ -789,6 +1021,30 @@ def build_ui_explore_graph(rt: ExploreRuntime):
         if shot_key and trace:
             trace[-1]["screenshot_key"] = shot_key
         out: dict[str, Any] = {"trace": trace, "url": url, "error": ""}
+        if action == "fill" and rows and any(r.get("status") == "ok" for r in rows):
+            filled_refs = list(state.get("filled_refs") or [])
+            if is_element_ref(sel):
+                filled_ref = normalize_ref(sel)
+                if filled_ref not in filled_refs:
+                    filled_refs.append(filled_ref)
+                out["filled_refs"] = filled_refs
+                if snapshot_has_open_dialog(snap) and ref_in_dialog_scope(snap, filled_ref):
+                    submit = force_click_submit(snap, filled_ref=filled_ref)
+                    if submit:
+                        submit["_verified"] = False
+                        out["pending_dialog_submit"] = submit
+                        out["pending_dialog_misses"] = 0
+                        out["midscene_nudge"] = (
+                            "弹窗字段已填写成功。下一步点击弹窗内提交按钮；"
+                            "禁止重新点击背景打开按钮。"
+                        )
+        elif (
+            action == "click"
+            and pending_submit
+            and sel == str(pending_submit.get("selector") or "").strip()
+        ):
+            out["pending_dialog_submit"] = {}
+            out["pending_dialog_misses"] = 0
         if already or (fp and not rows):
             if fp == CAPTCHA_READ_FINGERPRINT:
                 out["midscene_nudge"] = (

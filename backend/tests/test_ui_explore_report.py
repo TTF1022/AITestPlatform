@@ -2,11 +2,14 @@ from app.services.ui_automation.ui_explore_report import (
     annotate_steps,
     bind_trace_to_matrix,
     build_explore_report,
+    count_test_design_fields,
     derive_matrix_from_explore,
     ensure_plan_matrix,
+    expand_cases_from_test_design,
     hydrate_matrix_from_trace,
     infer_driver,
     matrix_bind_issues,
+    matrix_rows_from_testcases,
     normalize_matrix,
     skeletonize_plan_matrix,
 )
@@ -1043,3 +1046,150 @@ def test_derive_matrix_llm_same_path_keeps_complete_business_case():
     )
     assert len(rows) == 2
     assert rows[1]["name"] == "需求全流程"
+
+
+def test_matrix_rows_from_testcases_preserves_manual_case_id():
+    rows = matrix_rows_from_testcases(
+        [
+            {
+                "id": 101,
+                "title": "创建需求成功",
+                "steps": [{"action": "点击新建", "expected": "弹窗出现"}],
+                "test_data": "标题：demo",
+                "overall_expected": "列表出现 demo",
+                "precondition": "已登录",
+            },
+            {
+                "id": 102,
+                "title": "标题为空校验",
+                "steps": [{"action": "不填标题点保存", "expected": "提示必填"}],
+                "overall_expected": "提示必填",
+            },
+        ],
+        default_start="/projects/1/requirements",
+    )
+    assert len(rows) == 2
+    assert rows[0]["manual_case_id"] == 101
+    assert rows[0]["name"] == "创建需求成功"
+    assert rows[1]["manual_case_id"] == 102
+    scripts = matrix_to_case_scripts(rows, start_path="/projects/1/requirements")
+    assert scripts[0].get("manual_case_id") == 101
+    assert scripts[1].get("manual_case_id") == 102
+
+
+def test_expand_cases_from_test_design_adds_per_field_when_llm_fails():
+    class Boom:
+        def chat_complete(self, *a, **k):
+            raise RuntimeError("llm down")
+
+    trace = [
+        {"kind": "goto", "path": "/", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "标题",
+            "role": "textbox",
+            "value": "demo",
+            "cli_locator": 'page.getByRole("textbox", { name: "标题" })',
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "描述",
+            "role": "textbox",
+            "value": "正文",
+            "cli_locator": 'page.getByRole("textbox", { name: "描述" })',
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "保存",
+            "role": "button",
+            "cli_locator": 'page.getByRole("button", { name: "保存" })',
+        },
+    ]
+    rows = expand_cases_from_test_design(
+        prompt="新增需求",
+        goal="新增需求",
+        trace=trace,
+        llm=Boom(),
+        start_path="/",
+        case_name="新增需求",
+    )
+    names = [r.get("name") for r in rows]
+    assert any("主成功" in str(n) or n == "新增需求" for n in names)
+    assert any("标题" in str(n) and "空" in str(n) for n in names)
+    assert any("描述" in str(n) and "空" in str(n) for n in names)
+    assert len(rows) >= 3
+
+
+def test_expand_crud_single_llm_case_forces_business_cases_without_fields():
+    class OneCaseLlm:
+        def chat_complete(self, *args, **kwargs):
+            return (
+                '{"matrix":[{"id":"TC-01","name":"需求文档全流程",'
+                '"expected":"操作成功","step_indexes":[0,1,2,3]}]}'
+            )
+
+    trace = [
+        {"kind": "goto", "path": "/requirements", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "新建需求",
+            "role": "button",
+            "cli_locator": 'page.getByRole("button", { name: "新建需求" })',
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "编辑",
+            "role": "button",
+            "cli_locator": 'page.getByRole("button", { name: "编辑" })',
+        },
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "删除",
+            "role": "button",
+            "cli_locator": 'page.getByRole("button", { name: "删除" })',
+        },
+    ]
+    rows = expand_cases_from_test_design(
+        prompt="创建项目并完成需求文档新增、查询、编辑、删除",
+        goal="需求文档增删改查",
+        checklist=["新增需求", "查询需求", "编辑需求", "删除需求"],
+        trace=trace,
+        llm=OneCaseLlm(),
+        start_path="/requirements",
+    )
+    names = [str(row.get("name") or "") for row in rows]
+    assert len(rows) >= 4
+    for action in ("新增", "查询", "编辑", "删除"):
+        assert any(action in name for name in names)
+
+
+def test_count_test_design_fields_reads_cli_locator_names():
+    trace = [
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "value": "demo",
+            "cli_locator": 'page.getByRole("textbox", { name: "项目名称" })',
+        },
+        {
+            "kind": "fill",
+            "status": "ok",
+            "driver": "playwright",
+            "value": "description",
+            "cli_locator": 'page.getByPlaceholder("项目描述")',
+        },
+    ]
+    assert count_test_design_fields(trace) == 2

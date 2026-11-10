@@ -16,6 +16,25 @@ from app.services.ui_automation.ui_scenario_agent import (
 from tests.conftest import TestingSessionLocal
 
 
+def test_ui_scenario_events_receive_stable_sequence_without_mutating_source():
+    from app.api.ui_automation.ui_scenario_agent import (
+        _event_with_seq,
+        _events_with_seq,
+    )
+
+    source = [
+        {"type": "log", "message": "first"},
+        {"type": "trial_done", "status": "passed"},
+    ]
+
+    sequenced = _events_with_seq(source)
+
+    assert [event["seq"] for event in sequenced] == [0, 1]
+    assert "seq" not in source[0]
+    assert sequenced[0]["message"] == "first"
+    assert _event_with_seq(source[1], 1) == sequenced[1]
+
+
 def _user(username: str, pw: str):
     db = TestingSessionLocal()
     try:
@@ -209,6 +228,89 @@ def test_apply_user_message_writes_back_case_scripts(monkeypatch):
     assert session.status == "awaiting_confirm"
     asst = [m for m in session.messages_json if m.get("role") == "assistant"]
     assert asst and "TC-001" in asst[-1]["content"]
+
+
+def test_apply_user_message_error_reexplore_applies_tune(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.services.ui_automation.ui_scenario_agent import apply_user_message
+
+    session = SimpleNamespace(
+        id=99,
+        status="error",
+        playwright_code="",
+        plan_json={
+            "_headed": True,
+            "_auth_mode": None,
+            "_single_case": False,
+            "_testcase_ids": [],
+        },
+        messages_json=[],
+        events_json=[],
+        credentials_json=None,
+        thread_id="tid-retune",
+        project_id=1,
+        env_id=10,
+        browser="chromium",
+        testcase_id=None,
+        prompt="旧目标",
+        dry_run_status=None,
+        dry_run_error="",
+        error_message="已手动停止探索",
+        celery_task_id=None,
+    )
+    db = MagicMock()
+    env = SimpleNamespace(id=22, queue_name="ui")
+    enqueued: list[tuple[int, str]] = []
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.resolve_env",
+        lambda _db, _pid, _env_id: env,
+    )
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.emit_log",
+        lambda *a, **k: None,
+    )
+
+    def _enqueue(sid: int, queue: str) -> str:
+        enqueued.append((sid, queue))
+        return "task-1"
+
+    apply_user_message(
+        db,
+        session,  # type: ignore[arg-type]
+        "改成无头并绑定功能用例",
+        llm_cfg=LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="k",
+            model="m",
+            allowed_models_csv="",
+        ),
+        enqueue_explore=_enqueue,
+        explore_tune={
+            "env_id": 22,
+            "browser": "firefox",
+            "headed": False,
+            "auth_mode": "none",
+            "testcase_ids": [11, 12],
+        },
+    )
+
+    assert session.status == "running"
+    assert session.env_id == 22
+    assert session.browser == "firefox"
+    assert session.testcase_id == 11
+    assert session.error_message == ""
+    assert session.plan_json["_headed"] is False
+    assert session.plan_json["_auth_mode"] == "none"
+    assert session.plan_json["_testcase_ids"] == [11, 12]
+    assert session.plan_json["_bound_functional_cases"] is True
+    assert session.plan_json["_single_case"] is False
+    assert enqueued == [(99, "ui")]
+    assert session.celery_task_id == "task-1"
+    assert "改成无头并绑定功能用例" in (session.prompt or "")
 
 
 def test_extract_credentials_from_text():
@@ -1204,13 +1306,27 @@ def test_ui_scenario_agent_trial_run(monkeypatch, tmp_path):
 
         execute_session_trial_run(db, session_id)
 
+    returned_rows = [{"action": "goto", "status": "passed", "error_message": ""}]
+
     def fake_execute_ui_script(**kwargs):
         from pathlib import Path
 
         save = kwargs.get("save_storage_state_path")
         if save:
             Path(save).write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
-        return [{"action": "goto", "status": "passed", "error_message": ""}]
+        rows = [dict(item) for item in returned_rows]
+        screenshot_saver = kwargs.get("screenshot_saver")
+        on_step = kwargs.get("on_step")
+        for index, item in enumerate(rows):
+            item.setdefault("order", index)
+            item.setdefault("duration_ms", 25 + index)
+            item.setdefault("selector", "/login")
+            item.setdefault("detail_json", {"url": "https://app.example.com/home"})
+            if screenshot_saver:
+                item["screenshot_key"] = screenshot_saver(b"\x89PNG\r\n\x1a\ntrial", f"step_{index}.png")
+            if on_step:
+                on_step(item)
+        return rows
 
     agent_api.set_explore_runner(fake_explore)
     agent_api.set_trial_runner(fake_trial)
@@ -1244,15 +1360,64 @@ def test_ui_scenario_agent_trial_run(monkeypatch, tmp_path):
                 isinstance(ev, dict)
                 and ev.get("type") == "trial_done"
                 and ev.get("status") == "passed"
+                and ev.get("steps") == 1
                 for ev in events
             )
+            trial_steps = [
+                ev for ev in events if isinstance(ev, dict) and ev.get("type") == "trial_step"
+            ]
+            assert len(trial_steps) == 1
+            assert trial_steps[0]["phase"] == "login"
+            assert (trial_steps[0].get("data") or {}).get("screenshot_key")
             plan = body.get("plan") or {}
+            step_results = (plan.get("_trial") or {}).get("step_results") or []
+            assert len(step_results) == 1
+            assert step_results[0]["status"] == "passed"
+            assert step_results[0]["duration_ms"] == 25
+            shot_key = step_results[0]["screenshot_key"]
+            assert shot_key.startswith(f"{pid}/ui-explore/{sess['id']}/")
+            shot = client.get(
+                (
+                    f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/"
+                    f"{sess['id']}/screenshots"
+                ),
+                headers=h,
+                params={"key": shot_key},
+            )
+            assert shot.status_code == 200
+            assert shot.content.startswith(b"\x89PNG")
             auth = plan.get("_trial_auth") or {}
             assert auth.get("path")
             assert auth.get("from_case") == "TC-01"
             from pathlib import Path
 
             assert Path(auth["path"]).is_file()
+
+            returned_rows.clear()
+            empty = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sess['id']}/trial-run",
+                headers=h,
+                json={"case_id": "TC-01", "headed": False, "script": script},
+            )
+            assert empty.status_code == 200, empty.text
+            empty_body = empty.json()
+            assert empty_body["dry_run_status"] == "error"
+            assert "未返回任何执行步骤" in empty_body["dry_run_error"]
+            assert (empty_body["plan"]["_trial"].get("step_results") or []) == []
+
+            returned_rows.append({"action": "click", "status": "unknown"})
+            unknown = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sess['id']}/trial-run",
+                headers=h,
+                json={"case_id": "TC-01", "headed": False, "script": script},
+            )
+            assert unknown.status_code == 200, unknown.text
+            unknown_body = unknown.json()
+            assert unknown_body["dry_run_status"] == "error"
+            unknown_steps = unknown_body["plan"]["_trial"].get("step_results") or []
+            assert len(unknown_steps) == 1
+            assert unknown_steps[0]["action"] == "click"
+            assert "状态异常" in unknown_body["dry_run_error"]
     finally:
         agent_api.set_explore_runner(None)
         agent_api.set_trial_runner(None)
@@ -1330,7 +1495,7 @@ def test_ui_scenario_agent_trial_needs_auth_bootstraps_login(monkeypatch, tmp_pa
                 },
                 {
                     "id": "TC-02",
-                    "name": "新建项目",
+                        "name": "查看项目列表",
                     "ready": True,
                     "code": biz_script,
                     "is_login": False,
@@ -1363,7 +1528,20 @@ def test_ui_scenario_agent_trial_needs_auth_bootstraps_login(monkeypatch, tmp_pa
         save = kwargs.get("save_storage_state_path")
         if save:
             Path(save).write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
-        return [{"action": "goto", "status": "passed", "error_message": ""}]
+        row = {
+            "order": 0,
+            "action": "goto",
+            "status": "passed",
+            "error_message": "",
+            "duration_ms": 10,
+        }
+        screenshot_saver = kwargs.get("screenshot_saver")
+        if screenshot_saver:
+            row["screenshot_key"] = screenshot_saver(b"\x89PNG\r\n\x1a\ntrial", "step_0.png")
+        on_step = kwargs.get("on_step")
+        if on_step:
+            on_step(row)
+        return [row]
 
     agent_api.set_explore_runner(fake_explore)
     agent_api.set_trial_runner(fake_trial)
@@ -1396,6 +1574,10 @@ def test_ui_scenario_agent_trial_needs_auth_bootstraps_login(monkeypatch, tmp_pa
             assert calls[1]["storage_state_path"] == calls[0]["save_storage_state_path"]
             plan = body.get("plan") or {}
             assert (plan.get("_trial_auth") or {}).get("from_case") == "TC-01"
+            steps = (plan.get("_trial") or {}).get("step_results") or []
+            assert [step["phase"] for step in steps] == ["login", "business"]
+            assert all(step.get("screenshot_key") for step in steps)
+            assert (plan.get("_trial") or {}).get("steps") == 2
     finally:
         agent_api.set_explore_runner(None)
         agent_api.set_trial_runner(None)
@@ -1481,6 +1663,152 @@ def test_ui_scenario_agent_trial_run_rejects_while_running(monkeypatch):
             json={"case_id": "TC-01", "headed": True},
         )
         assert second.status_code == 400
+    finally:
+        agent_api.set_explore_runner(None)
+        agent_api.set_trial_runner(None)
+
+
+def test_ui_scenario_agent_trial_repair_reruns_and_writes_back(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+    from app.services.ai.effective_ai_settings import LlmRuntime
+
+    runtime = LlmRuntime(
+        api_base="https://example.com/v1",
+        api_key="test-key",
+        model="m",
+        allowed_models_csv="m",
+    )
+    monkeypatch.setattr("app.api.ui_automation.ui_scenario_agent.get_llm_runtime", lambda db: runtime)
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.get_llm_runtime", lambda db: runtime
+    )
+
+    _user("uisa_trial_repair", "p")
+    tok = _login("uisa_trial_repair", "p")
+    pid = _project(tok, "UISATrialRepair")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    env_id = er.json()["id"]
+    old_script = (
+        "async function run(page, agent) {\n"
+        "  await page.goto('/requirements');\n"
+        "  await expect(page.getByText('需求文档')).toBeVisible();\n"
+        "}\n"
+    )
+    fixed_script = old_script.replace("'需求文档'", "'需求文档详情'")
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        row.status = "awaiting_confirm"
+        row.plan_json = {
+            "goal": "查看需求",
+            "case_scripts": [
+                {
+                    "id": "TC-01",
+                    "name": "查看需求",
+                    "ready": True,
+                    "code": old_script,
+                    "needs_auth": False,
+                    "is_login": False,
+                }
+            ],
+        }
+        row.playwright_code = old_script
+        db.commit()
+
+    def fake_trial(db, session_id: int) -> None:
+        from app.services.ui_automation.ui_scenario_agent import execute_session_trial_run
+
+        execute_session_trial_run(db, session_id)
+
+    calls = 0
+
+    def fake_execute(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return [
+                {
+                    "status": "error",
+                    "error_message": "locator not found",
+                    "selector": "text=需求文档",
+                    "failure_url": "https://app.example.com/requirements",
+                    "failure_snapshot": "- heading: 需求文档详情",
+                }
+            ]
+        return [{"status": "passed", "error_message": ""}]
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_codegen_agents.repair_trial_script",
+        lambda **_kwargs: (fixed_script, []),
+    )
+    agent_api.set_explore_runner(fake_explore)
+    agent_api.set_trial_runner(fake_trial)
+    try:
+        with patch(
+            "app.services.ui_automation.ui_runner.execute_ui_script",
+            side_effect=fake_execute,
+        ):
+            created = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+                headers=h,
+                json={"prompt": "查看需求", "env_id": env_id},
+            ).json()
+            failed = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-run",
+                headers=h,
+                json={"case_id": "TC-01", "headed": False},
+            )
+            assert failed.status_code == 200, failed.text
+            failed_body = failed.json()
+            assert failed_body["dry_run_status"] == "error"
+            assert (failed_body["plan"]["_trial"]["failure"]["failure_snapshot"])
+
+            repaired = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair",
+                headers=h,
+                json={"case_id": "TC-01"},
+            )
+            assert repaired.status_code == 200, repaired.text
+            body = repaired.json()
+            assert body["dry_run_status"] == "passed"
+            assert body["plan"]["_trial"]["repair_attempts"] == 1
+            assert body["plan"]["case_scripts"][0]["code"] == fixed_script
+            assert body["playwright_code"] == fixed_script
+
+            from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+
+            db = TestingSessionLocal()
+            try:
+                row = db.get(UiScenarioAgentSession, created["id"])
+                plan = dict(row.plan_json)
+                plan["_trial"] = {
+                    **dict(plan["_trial"]),
+                    "status": "failed",
+                    "failure": {"error_message": "still failed"},
+                    "repair_attempts": 2,
+                }
+                row.plan_json = plan
+                row.dry_run_status = "failed"
+                db.commit()
+            finally:
+                db.close()
+            limited = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair",
+                headers=h,
+                json={"case_id": "TC-01"},
+            )
+            assert limited.status_code == 400
+            assert "2 轮上限" in limited.text
     finally:
         agent_api.set_explore_runner(None)
         agent_api.set_trial_runner(None)

@@ -44,6 +44,8 @@ class GeneratedCase(BaseModel):
     test_data: str | None = Field(default=None, max_length=65535)
     case_type: str | None = Field(default=None, max_length=32)
     priority: str | None = Field(default=None, max_length=64)
+    test_point_id: str | None = Field(default=None, max_length=64)
+    acceptance_refs: list[str] = Field(default_factory=list)
     steps: list[GeneratedCaseStep] = Field(default_factory=list)
 
     @field_validator("precondition", mode="before")
@@ -61,11 +63,55 @@ class GeneratedCase(BaseModel):
     def _case_type(cls, value: object) -> str | None:
         return clean_case_type(value)
 
+    @field_validator("test_point_id", mode="before")
+    @classmethod
+    def _test_point_id(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+
+class CaseProposalPayload(BaseModel):
+    baseline: list[dict] = Field(default_factory=list)
+    changes: list[dict] = Field(default_factory=list)
+    decisions: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("decisions")
+    @classmethod
+    def _keep_known_decisions(cls, value: dict[str, str]) -> dict[str, str]:
+        return {
+            key: decision
+            for key, decision in value.items()
+            if decision in ("accepted", "rejected")
+        }
+
 
 class AgentArtifacts(BaseModel):
     requirement_analysis: dict | None = None
     test_points: list[dict] = Field(default_factory=list)
     review: dict | None = None
+    rag_context: dict | None = None
+    review_stale: bool = False
+    proposal: CaseProposalPayload | None = None
+
+
+class CachedRagContext(BaseModel):
+    requirement_id: int | None = None
+    knowledge_library_id: int | None = None
+    context: str = Field(default="", max_length=8000)
+
+
+class LastReviewIssue(BaseModel):
+    case_title: str = ""
+    issue_type: str = ""
+    detail: str = ""
+
+
+class LastReview(BaseModel):
+    summary: str = ""
+    issues: list[LastReviewIssue] = Field(default_factory=list)
+    dimension_scores: dict[str, int] | None = None
 
 
 class AiGenerateRequest(BaseModel):
@@ -80,6 +126,8 @@ class AiGenerateRequest(BaseModel):
     agent_artifacts: AgentArtifacts | None = None
     enable_case_review: bool = False
     review_dimensions: list[ReviewDimensionConfig] = Field(default_factory=list)
+    last_review: LastReview | None = None
+    cached_rag: CachedRagContext | None = None
 
 
 class LlmOptionsOut(BaseModel):

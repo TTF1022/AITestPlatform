@@ -34,6 +34,7 @@ import {
 import ListViewToggle, { useListViewMode } from '../components/ListViewToggle'
 import MarkdownPane from '../components/MarkdownPane'
 import RequirementAnalysisPane, {
+  analysisToMarkdown,
   type RequirementAnalysisData,
 } from '../components/RequirementAnalysisPane'
 import { useTableScrollY } from '../hooks/useTableScrollY'
@@ -171,6 +172,30 @@ function attachmentLabel(r: Requirement): string {
   if (atts.length === 0) return '手工'
   if (atts.length === 1) return atts[0].filename
   return `${atts[0].filename} 等 ${atts.length} 个`
+}
+
+function downloadRequirementAnalysis(
+  requirement: Requirement,
+  pending: RequirementAnalysis | null,
+) {
+  const analysis = pending ?? requirement.analysis_json
+  if (!analysis) return
+
+  const meta = requirement.analyzed_at
+    ? `\n\n分析时间：${formatBeijing(requirement.analyzed_at)}`
+    : ''
+  const markdown = `# 需求分析：${requirement.title}${meta}\n\n${analysisToMarkdown(analysis)}\n`
+  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  const safeTitle = requirement.title.replace(/[\\/:*?"<>|]/g, '-').trim()
+
+  anchor.href = url
+  anchor.download = safeTitle
+    ? `需求分析-${safeTitle}.md`
+    : `requirement-${requirement.id}-analysis.md`
+  anchor.click()
+  URL.revokeObjectURL(url)
 }
 
 export default function RequirementList() {
@@ -1232,6 +1257,11 @@ export default function RequirementList() {
         footer={
           <Space wrap>
             <Button onClick={closeAnalysis}>关闭</Button>
+            {analysisReq?.analysis_json ? (
+              <Button onClick={() => downloadRequirementAnalysis(analysisReq, analysisPending)}>
+                导出 Markdown
+              </Button>
+            ) : null}
             {analysisPending ? (
               <>
                 <Button

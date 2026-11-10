@@ -34,6 +34,8 @@ class BrowserAuth:
     extra_http_headers: dict[str, str] | None = None
     local_storage: dict[str, str] | None = None
     token_present: bool = False
+    account_selection_required: bool = False
+    available_accounts: list[str] = field(default_factory=list)
     storage_state_path: str | None = field(default=None, repr=False)
 
     def materialize_storage_path(self) -> str | None:
@@ -121,6 +123,31 @@ def get_account_storage_state(env: Any, account_name: str | None) -> dict[str, A
     if not name:
         return None
     return decode_auth_states(getattr(env, "auth_states_encrypted", None)).get(name)
+
+
+def storage_state_account_names(env: Any) -> list[str]:
+    """Configured account names that have a captured, usable storageState."""
+    states = decode_auth_states(getattr(env, "auth_states_encrypted", None))
+    accounts = getattr(env, "accounts_json", None)
+    ordered = [
+        str(row.get("name") or "").strip()
+        for row in (accounts if isinstance(accounts, list) else [])
+        if isinstance(row, dict) and str(row.get("name") or "").strip() in states
+    ]
+    for name in states:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def browser_auth_satisfies_business(auth: BrowserAuth) -> bool:
+    """Whether a business case can start authenticated without running a login case."""
+    return bool(
+        auth.storage_state
+        or auth.storage_state_path
+        or auth.extra_http_headers
+        or auth.local_storage
+    )
 
 
 def set_account_storage_state(env: Any, account_name: str, state: dict[str, Any]) -> None:
@@ -333,6 +360,9 @@ def resolve_browser_auth(
     name = (account_name or "").strip() or None
     token = resolve_token_value(env, override=token_override, extra_vars=token_vars)
     has_inject = env_has_inject_config(env)
+    available_accounts = storage_state_account_names(env)
+    if not name and len(available_accounts) == 1 and (mode == "account" or apply_env_defaults):
+        name = available_accounts[0]
 
     if mode == "account" or (apply_env_defaults and name):
         state = get_account_storage_state(env, name) if name else None
@@ -343,6 +373,7 @@ def resolve_browser_auth(
                 skip_login=True,
                 storage_state=state,
                 token_present=bool(token),
+                available_accounts=available_accounts,
             )
         if mode == "account":
             return BrowserAuth(
@@ -350,6 +381,8 @@ def resolve_browser_auth(
                 account_name=name,
                 skip_login=False,
                 token_present=bool(token),
+                account_selection_required=not name and len(available_accounts) > 1,
+                available_accounts=available_accounts,
             )
 
     if mode == "none" and not apply_env_defaults:
@@ -357,7 +390,12 @@ def resolve_browser_auth(
 
     should_inject = mode == "token" or (apply_env_defaults and has_inject)
     if not should_inject:
-        return BrowserAuth(mode="none", token_present=bool(token))
+        return BrowserAuth(
+            mode="none",
+            token_present=bool(token),
+            account_selection_required=apply_env_defaults and len(available_accounts) > 1,
+            available_accounts=available_accounts,
+        )
 
     headers, local_storage = resolve_inject_payload(
         env, extra_vars=token_vars, token_override=token_override
@@ -371,6 +409,7 @@ def resolve_browser_auth(
         extra_http_headers=headers,
         local_storage=local_storage,
         token_present=present,
+        available_accounts=available_accounts,
     )
 
 

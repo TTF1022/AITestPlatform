@@ -75,6 +75,45 @@ def test_session_crud():
                 }
             ],
             "llm_model": "gpt-4o",
+            "artifacts": {
+                "review": {
+                    "summary": "覆盖完整",
+                    "issues": [],
+                    "dimension_scores": {"coverage": 5},
+                },
+                "rag_context": {
+                    "requirement_id": None,
+                    "knowledge_library_id": None,
+                    "context": "已缓存检索",
+                },
+                "review_stale": True,
+                "proposal": {
+                    "baseline": [
+                        {
+                            "title": "草稿1",
+                            "steps": [{"order": 0, "action": "a", "expected": "e"}],
+                        }
+                    ],
+                    "changes": [
+                        {
+                            "id": "mod-0",
+                            "kind": "modified",
+                            "draftIndex": 0,
+                            "before": {"title": "草稿1"},
+                            "after": {"title": "草稿1-修订"},
+                            "fields": [
+                                {
+                                    "label": "标题",
+                                    "before": "草稿1",
+                                    "after": "草稿1-修订",
+                                }
+                            ],
+                            "issues": [],
+                        }
+                    ],
+                    "decisions": {"mod-0": "accepted", "drop-me": "later"},
+                },
+            },
         },
     )
     assert r_update.status_code == 200
@@ -83,10 +122,20 @@ def test_session_crud():
     assert len(body["messages"]) == 1
     assert len(body["drafts"]) == 1
     assert body["llm_model"] == "gpt-4o"
+    assert body["artifacts"]["review"]["summary"] == "覆盖完整"
+    assert body["artifacts"]["proposal"]["changes"][0]["id"] == "mod-0"
+    assert body["artifacts"]["proposal"]["decisions"] == {"mod-0": "accepted"}
 
     r_get = client.get(f"/api/v1/projects/{pid}/ai/sessions/{sid}", headers=headers)
     assert r_get.status_code == 200
     assert r_get.json()["title"] == "登录用例讨论"
+    assert r_get.json()["artifacts"]["review"]["dimension_scores"]["coverage"] == 5
+    assert r_get.json()["artifacts"]["rag_context"]["context"] == "已缓存检索"
+    assert r_get.json()["artifacts"]["review_stale"] is True
+    stored = r_get.json()["artifacts"]["proposal"]
+    assert stored["baseline"][0]["title"] == "草稿1"
+    assert stored["changes"][0]["after"]["title"] == "草稿1-修订"
+    assert stored["decisions"] == {"mod-0": "accepted"}
 
     r_delete = client.delete(f"/api/v1/projects/{pid}/ai/sessions/{sid}", headers=headers)
     assert r_delete.status_code == 204

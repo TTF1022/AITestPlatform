@@ -9,6 +9,18 @@ from app.services.ai.ai_http_errors import check_ai_http_response
 from app.services.ai.call_log import format_error, record_ai_call, token_fields
 from app.services.ai.effective_ai_settings import get_embedding_runtime
 
+MAX_EMBEDDING_INPUT_CHARS = 1800
+
+
+def _clean_embedding_texts(texts: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for text in texts:
+        value = (text or "").strip()
+        if not value:
+            raise AppError("bad_request", "Embedding 输入为空", status_code=400)
+        cleaned.append(value[:MAX_EMBEDDING_INPUT_CHARS])
+    return cleaned
+
 
 def embed_texts(
     texts: list[str],
@@ -18,6 +30,7 @@ def embed_texts(
 ) -> list[list[float]]:
     if not texts:
         return []
+    texts = _clean_embedding_texts(texts)
     cfg = get_embedding_runtime(db)
     request_text = "\n".join(texts)
     started = time.perf_counter()

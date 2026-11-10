@@ -21,6 +21,19 @@ def _response_snippet(response: httpx.Response, limit: int = 500) -> str:
     return text[:limit] + "..."
 
 
+def _upstream_message(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return str(error.get("message") or "").strip()
+    return str(payload.get("message") or "").strip()
+
+
 def check_ai_http_response(response: httpx.Response, service: str) -> None:
     """Raise AppError when the upstream AI HTTP response is not successful."""
     if response.is_success:
@@ -52,8 +65,16 @@ def check_ai_http_response(response: httpx.Response, service: str) -> None:
             f"{service} 请求过于频繁或额度不足，请稍后重试",
             status_code=429,
         )
+    upstream = _upstream_message(response)
+    detail = f"：{upstream}" if upstream else ""
+    if status == 400:
+        raise AppError(
+            "bad_request",
+            f"{service} 接口返回错误（HTTP {status}）{detail}",
+            status_code=400,
+        )
     raise AppError(
         "bad_gateway",
-        f"{service} 接口返回错误（HTTP {status}）",
+        f"{service} 接口返回错误（HTTP {status}）{detail}",
         status_code=502,
     )
