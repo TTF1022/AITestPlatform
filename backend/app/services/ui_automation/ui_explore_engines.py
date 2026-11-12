@@ -11,27 +11,31 @@ from app.services.ai.effective_ai_settings import LlmRuntime, MidsceneRuntime
 from app.services.ui_automation.node_ui_runner import explore_with_midscene
 from app.services.ui_automation.ui_cli_explorer import (
     REPEATED_MIDSCENE_NOOP,
-    compile_cli_trace_script,
     run_cli_explore_loop,
 )
 from app.services.ui_automation.ui_explore_report import (
     _skeleton_steps_for_row,
+    apply_sequential_explore_matrix,
     bind_trace_to_matrix,
     count_test_design_fields,
     ensure_plan_matrix,
     expand_cases_from_test_design,
+    filter_modal_fragment_matrix,
+    matrix_missing_crud_actions,
+    test_design_actions,
     hydrate_matrix_from_trace,
 )
 from app.services.ui_automation.ui_codegen_agents import design_cases, run_codegen_pipeline
+from app.services.ui_automation.ui_page_knowledge import (
+    build_page_knowledge,
+    merge_trace_into_knowledge,
+    validate_matrix_against_knowledge,
+)
+from app.services.ui_automation.ui_recon_explore import run_recon_explore
 from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_EXPLORE_POLICY
 from app.services.ui_automation.ui_node_script import (
-    _assert_statements,
     actions_to_node_script,
-    is_runnable_ui_script,
     matrix_to_case_scripts,
-    matrix_to_node_script,
-    script_has_assert,
-    script_has_missing_stable_locator,
 )
 
 ENGINES = ("playwright", "midscene")
@@ -142,18 +146,6 @@ def _trace_from_actions(
     return annotate_steps(trace)
 
 
-def _append_script_lines(script: str, lines: list[str]) -> str:
-    extra = [ln.strip() for ln in lines if str(ln).strip()]
-    if not extra:
-        return script or ""
-    text = (script or "").rstrip()
-    if text.endswith("}"):
-        body = text[:-1].rstrip()
-        indented = "\n".join(f"  {ln}" for ln in extra)
-        return f"{body}\n{indented}\n}}\n"
-    return text + ("\n" if text else "") + "\n".join(extra) + "\n"
-
-
 def run_playwright_cli_engine(
     *,
     base_url: str,
@@ -186,6 +178,10 @@ def run_playwright_cli_engine(
     explore_ctx = merge_explore_ctx(ctx, username=username, password=password)
     incoming = dict(plan or {})
     single_case = bool(incoming.get("_single_case"))
+    if not single_case and not incoming.get("_bound_functional_cases"):
+        cl = incoming.get("checklist") if isinstance(incoming.get("checklist"), list) else []
+        if cl and not (isinstance(incoming.get("matrix"), list) and incoming["matrix"]):
+            incoming = apply_sequential_explore_matrix(incoming)
     has_preset_matrix = (
         isinstance(incoming.get("matrix"), list) and bool(incoming["matrix"])
     )
@@ -214,9 +210,13 @@ def run_playwright_cli_engine(
         except Exception:  # noqa: BLE001
             mid_cfg = None
     bound_cases = bool(incoming.get("_bound_functional_cases")) or has_preset_matrix
+    sequential = bool(incoming.get("_sequential_matrix"))
     if on_log is not None:
         if single_case:
             mode = "单脚本"
+        elif sequential and has_preset_matrix:
+            n = len(plan_obj.get("matrix") or [])
+            mode = f"按检查点矩阵顺序探索（{n} 条）"
         elif bound_cases:
             mode = "按功能用例生成"
         else:
@@ -229,25 +229,80 @@ def run_playwright_cli_engine(
                 else "；未配置 Midscene，视觉步将跳过…"
             )
         )
-    trace = run_cli_explore_loop(
-        base_url=base_url,
-        plan=plan_obj,
-        ctx=explore_ctx,
-        llm_cfg=llm,
-        headed=headed,
-        max_steps=max_steps,
-        timeout_ms=timeout_ms,
-        should_cancel=should_cancel,
-        on_step=on_step,
-        on_log=on_log,
-        on_need_human=on_need_human,
-        on_screenshot=on_screenshot,
-        midscene_model_config=mid_cfg,
-        agent_driver="midscene",
-        storage_state=storage_state,
-        extra_http_headers=extra_http_headers,
-        local_storage=local_storage,
+    recon_session = None
+    recon_trace: list[dict[str, Any]] = []
+    run_recon = (
+        bool(settings.ui_recon_enabled)
+        and not single_case
+        and (sequential or has_preset_matrix or bool(plan_obj.get("_recon_force")))
     )
+    if run_recon:
+        if on_log is not None:
+            on_log("站点测绘：只读导航 BFS（同域链接）…")
+        try:
+            recon_trace, recon_session = run_recon_explore(
+                base_url=base_url,
+                start_path=str(plan_obj.get("start_path") or start_path or "/"),
+                headed=headed,
+                timeout_ms=timeout_ms,
+                should_cancel=should_cancel,
+                on_log=on_log,
+                storage_state=storage_state,
+                extra_http_headers=extra_http_headers,
+                local_storage=local_storage,
+            )
+            plan_obj["recon_trace"] = recon_trace
+            plan_obj["page_knowledge"] = build_page_knowledge(recon_trace)
+            matrix_in = plan_obj.get("matrix") if isinstance(plan_obj.get("matrix"), list) else []
+            warns = validate_matrix_against_knowledge(matrix_in, plan_obj["page_knowledge"])
+            if warns:
+                plan_obj["_recon_warnings"] = warns
+                if on_log is not None:
+                    on_log("测绘校验：" + "；".join(warns[:3]))
+        except Exception as ex:  # noqa: BLE001
+            log.warning("recon explore failed: %s", ex)
+            if on_log is not None:
+                on_log(f"站点测绘失败，跳过测绘继续探索：{ex}")
+    elif not single_case and (sequential or has_preset_matrix):
+        plan_obj["page_knowledge"] = build_page_knowledge([])
+        if on_log is not None:
+            on_log("结构化页面知识：探索中增量记录（未启用 BFS 测绘）")
+    try:
+        trace = run_cli_explore_loop(
+            base_url=base_url,
+            plan=plan_obj,
+            ctx=explore_ctx,
+            llm_cfg=llm,
+            headed=headed,
+            max_steps=max_steps,
+            timeout_ms=timeout_ms,
+            should_cancel=should_cancel,
+            on_step=on_step,
+            on_log=on_log,
+            on_need_human=on_need_human,
+            on_screenshot=on_screenshot,
+            session=recon_session,
+            midscene_model_config=mid_cfg,
+            agent_driver="midscene",
+            storage_state=storage_state,
+            extra_http_headers=extra_http_headers,
+            local_storage=local_storage,
+        )
+    finally:
+        if recon_session is not None:
+            try:
+                recon_session.close()
+            except Exception:  # noqa: BLE001
+                log.debug("recon session close failed", exc_info=True)
+    if isinstance(plan_obj.get("page_knowledge"), dict):
+        plan_obj["page_knowledge"] = merge_trace_into_knowledge(plan_obj["page_knowledge"], trace)
+    matrix_post = plan_obj.get("matrix") if isinstance(plan_obj.get("matrix"), list) else []
+    if matrix_post and isinstance(plan_obj.get("page_knowledge"), dict):
+        post_warns = validate_matrix_against_knowledge(matrix_post, plan_obj["page_knowledge"])
+        if post_warns:
+            plan_obj["_recon_warnings"] = post_warns
+            if on_log is not None:
+                on_log("页面知识校验：" + "；".join(post_warns[:3]))
     finish_reason = str(plan_obj.get("_explore_finish_reason") or "")
     if isinstance(plan, dict):
         if finish_reason:
@@ -255,82 +310,19 @@ def run_playwright_cli_engine(
 
     raw_matrix = plan_obj.get("matrix") if isinstance(plan_obj.get("matrix"), list) else []
     if single_case:
-        script = compile_cli_trace_script(
-            trace,
-            start_path=start_path or str(plan_obj.get("start_path") or "/"),
-            ctx=explore_ctx,
-            username=username,
-            password=password,
-        )
         case_name = str(plan_obj.get("case_name") or goal or "UI 用例").strip() or "UI 用例"
         start = start_path or str(plan_obj.get("start_path") or "/")
         expected = str(plan_obj.get("expected") or (plan or {}).get("expected") or "")
-        steps = _skeleton_steps_for_row(start=start, expected=expected)
-        assert_steps = [s for s in steps if str(s.get("action") or "").startswith("assert")]
-        if assert_steps and not script_has_assert(script):
-            extra: list[str] = []
-            for step in assert_steps:
-                extra.extend(_assert_statements(step, start_path=start))
-            script = _append_script_lines(script, extra)
-        has_assert = bool(assert_steps) or script_has_assert(script)
-        ready = (
-            bool((script or "").strip())
-            and has_assert
-            and is_runnable_ui_script(script)
-            and not script_has_missing_stable_locator(script)
-        )
-        deliver_code = script if ready else ""
-        matrix = [
-            {
-                "id": "TC-001",
-                "name": case_name,
-                "start_url": start,
-                "data": str(plan_obj.get("test_data") or (plan or {}).get("test_data") or ""),
-                "expected": expected,
-                "steps": steps,
-                "ready": ready,
-                "has_assert": has_assert,
-            }
-        ]
-        case_scripts = [
-            {
-                "id": "TC-001",
-                "name": case_name,
-                "ready": ready,
-                "code": deliver_code,
-                "start_url": start,
-                "needs_auth": False,
-                "is_login": False,
-            }
-        ]
-    elif not bound_cases:
-        if on_log is not None:
-            on_log("探索完成，正在按测试设计扩展多条用例脚本…")
-        checklist = plan_obj.get("checklist") if isinstance(plan_obj.get("checklist"), list) else []
-        matrix = []
-        if isinstance(llm, LlmRuntime):
-            try:
-                matrix = design_cases(
-                    prompt=str((plan or {}).get("user_prompt") or explore_goal or goal or ""),
-                    goal=explore_goal or goal or "",
-                    trace=trace,
-                    llm=llm,
-                    start_path=start_path or str(plan_obj.get("start_path") or "/"),
-                    checklist=[str(x) for x in checklist],
-                    case_name=str(plan_obj.get("case_name") or "") or None,
-                )
-            except Exception as ex:  # noqa: BLE001
-                log.warning("CaseDesigner failed, using legacy design: %s", ex)
-        if not matrix:
-            matrix = expand_cases_from_test_design(
-                prompt=str((plan or {}).get("user_prompt") or explore_goal or goal or ""),
-                goal=explore_goal or goal or "",
-                trace=trace,
-                llm=None,
-                start_path=start_path or str(plan_obj.get("start_path") or "/"),
-                checklist=[str(x) for x in checklist],
-                case_name=str(plan_obj.get("case_name") or "") or None,
-            )
+        raw_row = {
+            "id": "TC-001",
+            "name": case_name,
+            "start_url": start,
+            "data": str(plan_obj.get("test_data") or (plan or {}).get("test_data") or ""),
+            "expected": expected,
+            "steps": _skeleton_steps_for_row(start=start, expected=expected),
+            "ready": bool(trace),
+        }
+        matrix = bind_trace_to_matrix([raw_row], trace) if trace else [raw_row]
         case_scripts = matrix_to_case_scripts(
             matrix,
             ctx=explore_ctx,
@@ -338,15 +330,97 @@ def run_playwright_cli_engine(
             password=password,
             start_path=start_path or "/",
         )
-        if on_log is not None:
-            ready_count = sum(
-                1 for item in case_scripts if item.get("ready") and item.get("code")
+    elif not bound_cases:
+        if sequential and isinstance(plan_obj.get("matrix"), list) and plan_obj["matrix"]:
+            if on_log is not None:
+                on_log("探索完成，正在按矩阵用例绑定轨迹…")
+            matrix = hydrate_matrix_from_trace(plan_obj["matrix"], trace)
+            if trace and not any(isinstance(r, dict) and r.get("ready") for r in matrix):
+                matrix = bind_trace_to_matrix(plan_obj["matrix"], trace)
+            case_scripts = matrix_to_case_scripts(
+                matrix,
+                ctx=explore_ctx,
+                username=username,
+                password=password,
+                start_path=start_path or "/",
             )
-            on_log(
-                "测试设计扩展完成："
-                f"识别字段 {count_test_design_fields(trace)} 个，"
-                f"生成用例 {len(matrix)} 条，可执行脚本 {ready_count} 条"
+            if on_log is not None:
+                ready_count = sum(
+                    1 for item in case_scripts if item.get("ready") and item.get("code")
+                )
+                on_log(f"矩阵绑定完成：{len(matrix)} 条用例，可执行脚本 {ready_count} 条")
+        elif plan_obj.get("_sequential_matrix"):
+            if on_log is not None:
+                on_log("顺序矩阵未绑定到轨迹，跳过事后 LLM 切 case")
+            matrix = plan_obj.get("matrix") if isinstance(plan_obj.get("matrix"), list) else []
+            case_scripts = matrix_to_case_scripts(
+                matrix,
+                ctx=explore_ctx,
+                username=username,
+                password=password,
+                start_path=start_path or "/",
             )
+        else:
+            if on_log is not None:
+                on_log("探索完成，正在按测试设计扩展多条用例脚本…")
+            checklist = plan_obj.get("checklist") if isinstance(plan_obj.get("checklist"), list) else []
+            user_prompt = str((plan or {}).get("user_prompt") or explore_goal or goal or "")
+            explore_goal_text = explore_goal or goal or ""
+            required_actions = test_design_actions(
+                prompt=user_prompt,
+                goal=explore_goal_text,
+                checklist=[str(x) for x in checklist],
+            )
+            matrix = []
+            if isinstance(llm, LlmRuntime):
+                try:
+                    matrix = design_cases(
+                        prompt=user_prompt,
+                        goal=explore_goal_text,
+                        trace=trace,
+                        llm=llm,
+                        start_path=start_path or str(plan_obj.get("start_path") or "/"),
+                        checklist=[str(x) for x in checklist],
+                        case_name=str(plan_obj.get("case_name") or "") or None,
+                    )
+                except Exception as ex:  # noqa: BLE001
+                    log.warning("CaseDesigner failed, using legacy design: %s", ex)
+            if matrix:
+                matrix = filter_modal_fragment_matrix(matrix)
+            if matrix and required_actions and matrix_missing_crud_actions(matrix, required_actions):
+                log.info(
+                    "CaseDesigner missing CRUD actions %s; falling back to expand_cases_from_test_design",
+                    matrix_missing_crud_actions(matrix, required_actions),
+                )
+                matrix = []
+            if not matrix:
+                matrix = expand_cases_from_test_design(
+                    prompt=user_prompt,
+                    goal=explore_goal_text,
+                    trace=trace,
+                    llm=llm if isinstance(llm, LlmRuntime) else None,
+                    start_path=start_path or str(plan_obj.get("start_path") or "/"),
+                    checklist=[str(x) for x in checklist],
+                    case_name=str(plan_obj.get("case_name") or "") or None,
+                )
+                if matrix:
+                    matrix = filter_modal_fragment_matrix(matrix)
+            case_scripts = matrix_to_case_scripts(
+                matrix,
+                ctx=explore_ctx,
+                username=username,
+                password=password,
+                start_path=start_path or "/",
+            )
+            if on_log is not None:
+                ready_count = sum(
+                    1 for item in case_scripts if item.get("ready") and item.get("code")
+                )
+                on_log(
+                    "测试设计扩展完成："
+                    f"识别字段 {count_test_design_fields(trace)} 个，"
+                    f"生成用例 {len(matrix)} 条，可执行脚本 {ready_count} 条"
+                )
     else:
         matrix = hydrate_matrix_from_trace(raw_matrix, trace)
         # Fallback to step-wise bind when hydrate left nothing ready but trace exists
@@ -359,8 +433,11 @@ def run_playwright_cli_engine(
             password=password,
             start_path=start_path or "/",
         )
+    if not isinstance(llm, LlmRuntime) and on_log is not None:
+        on_log("未配置 LLM，无法由 CaseCoder 生成脚本")
     if isinstance(llm, LlmRuntime):
         try:
+            # Headless trial/repair only when UI_CODEGEN_VERIFY=true; default is user session trial.
             case_scripts, generated_auth_path = run_codegen_pipeline(
                 matrix=matrix,
                 trace=trace,
@@ -380,9 +457,11 @@ def run_playwright_cli_engine(
             if generated_auth_path and isinstance(plan, dict):
                 plan["_trial_auth"] = {"path": generated_auth_path, "from_case": "codegen"}
         except Exception as ex:  # noqa: BLE001
-            log.exception("UI codegen pipeline failed; keeping template scripts: %s", ex)
+            log.exception("UI codegen pipeline failed: %s", ex)
             if on_log is not None:
-                on_log(f"subagent 代码生成失败，已回退模板脚本：{ex}")
+                on_log(f"CaseCoder 流水线失败，未交付脚本：{ex}")
+    if on_log is not None and not settings.ui_codegen_verify:
+        on_log("脚本已生成；可在左侧勾选批量试跑，或点「查看脚本」单条试跑（探索任务不自动试跑）")
     plan_obj["matrix"] = matrix
     plan_obj["case_scripts"] = case_scripts
     if isinstance(plan, dict):
@@ -391,33 +470,17 @@ def run_playwright_cli_engine(
         plan["_single_case"] = single_case
         plan["_bound_functional_cases"] = bound_cases
         plan["_explore_finish_reason"] = finish_reason or plan.get("_explore_finish_reason") or ""
+        if plan_obj.get("page_knowledge"):
+            plan["page_knowledge"] = plan_obj["page_knowledge"]
+        if plan_obj.get("recon_trace"):
+            plan["recon_trace"] = plan_obj["recon_trace"]
+        if plan_obj.get("_recon_warnings"):
+            plan["_recon_warnings"] = plan_obj["_recon_warnings"]
 
     ready_codes = [c.get("code") or "" for c in case_scripts if c.get("ready") and (c.get("code") or "").strip()]
     script = ready_codes[0] if ready_codes else ""
-    if not (script or "").strip():
-        script = matrix_to_node_script(
-            matrix,
-            ctx=explore_ctx,
-            username=username,
-            password=password,
-            start_path=start_path or "/",
-            only_ready=True,
-        )
-    if not (script or "").strip():
-        # Fallback: trace-only codegen (no asserts) — dry-run gate will fail without expect()
-        script = compile_cli_trace_script(
-            trace,
-            start_path=start_path or "/",
-            ctx=explore_ctx,
-            username=username,
-            password=password,
-        )
-    if not (script or "").strip():
-        script = (
-            "async function run(page, agent) {\n"
-            f"  await page.goto({json_task(start_path or '/')});\n"
-            "}\n"
-        )
+    if not (script or "").strip() and on_log is not None:
+        on_log("探索未产出可执行 LLM 脚本（需配置 LLM 且 CaseCoder/guard 通过）")
     raw_actions: list[dict[str, Any]] = []
     for item in trace:
         if not isinstance(item, dict) or item.get("status") == "error":

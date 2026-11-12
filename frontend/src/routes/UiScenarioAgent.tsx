@@ -12,9 +12,12 @@ import {
   App,
   Badge,
   Button,
+  Checkbox,
   Input,
+  Tabs,
   Modal,
   Popover,
+  Segmented,
   Select,
   Space,
   Switch,
@@ -32,9 +35,13 @@ import {
 } from '../components/ExploreShotThumb'
 import {
   TrialRunResult,
+  formatTrialFailMessage,
+  trialFailureSummaryForLabel,
   type TrialStepResult,
 } from '../components/TrialRunResult'
 import ScriptCodeEditor from '../components/ScriptCodeEditor'
+import ScriptDiffView from '../components/ScriptDiffView'
+import { applyHunkDecision, lineDiff } from '../utils/lineDiff'
 import PageBanner from './PageBanner'
 import {
   AgentChatCollapseButton,
@@ -107,10 +114,16 @@ type ExploreReport = {
   matrix?: MatrixRow[]
   steps?: UiStep[]
   midscene_checklist?: Array<Record<string, unknown>>
+  page_knowledge?: {
+    summary?: { pages_visited?: number; control_count?: number; edge_count?: number }
+  }
+  recon_warnings?: string[]
   summary?: {
     total_steps?: number
     playwright_steps?: number
     midscene_steps?: number
+    pages_visited?: number
+    recon_controls?: number
   }
   captcha?: Record<string, unknown> | null
 }
@@ -132,15 +145,24 @@ type ScenarioPlan = {
   matrix?: MatrixRow[]
   case_scripts?: CaseScript[]
   saved_ui_case_ids?: number[]
+  saved_ui_suite_id?: number
   explore_report?: ExploreReport
   engine?: 'midscene' | 'playwright' | string
   _trial?: {
     case_id?: string
     status?: string
+    error?: string
     failure?: Record<string, unknown> | null
     repair_attempts?: number
     repair_status?: string | null
     repair_requested?: boolean
+    repair_preview?: {
+      before?: string
+      after?: string
+      issues?: string[]
+      status?: string
+      created_at?: string
+    } | null
     step_results?: TrialStepResult[]
   }
 }
@@ -169,6 +191,7 @@ type UiAgentSession = {
   dry_run_error: string
   error_message: string
   saved_ui_case_id: number | null
+  saved_ui_suite_id: number | null
   run_id: number | null
 }
 
@@ -181,8 +204,15 @@ type ChatBubble = {
   arrivalSeq?: number
 }
 
+function isRunnableUiScript(code: string): boolean {
+  const text = (code || '').trim()
+  if (!text) return false
+  if (text.includes('MISSING_STABLE_LOCATOR')) return false
+  return /\bdef\s+run\s*\(/.test(text) || /async\s+function\s+run\s*\(/.test(text)
+}
+
 const WELCOME =
-  '你好，我是 UI 自动化 Agent。\n\n1. 探索引擎为 playwright+midscene（Playwright CLI 逐步 + Midscene 验证码读图等）\n2. 可选：点下方图标多选功能用例 / UI 环境；桌面图标切换有头/无头\n3. 选择功能用例后按所选用例各生成一条脚本；仅输入描述则先探索，再按测试设计扩展多条用例\n4. 账号密码可写在对话里（例如：账号 demo 密码 secret）\n5. 左侧可看报告与脚本；确认后才会写入 UI 用例'
+  '你好，我是 UI 自动化 Agent。\n\n1. 探索引擎为 playwright+midscene（Playwright CLI 逐步 + Midscene 验证码读图等）\n2. 可选：点下方图标多选功能用例 / UI 环境；桌面图标切换有头/无头\n3. 选择功能用例后按所选用例各生成一条脚本；仅输入描述则先探索，再按测试设计扩展多条用例\n4. 账号密码可写在对话里（例如：账号 demo 密码 secret）\n5. 左侧可看报告与脚本；勾选后批量试跑，或点「查看脚本」单条试跑，再确认写入 UI 用例'
 
 /** Align with backend ui_scenario_agent.MANUAL_STOP_MESSAGE */
 const MANUAL_STOP_MESSAGE = '已手动停止探索'
@@ -226,6 +256,15 @@ function formatEventLine(ev: Record<string, unknown>): string | null {
     const duration = typeof ev.duration_ms === 'number' ? ` ${ev.duration_ms}ms` : ''
     return `[trial] ${phase} ${action} ${status}${duration}`
   }
+  if (t === 'trial_repair_preview') {
+    return `[repair] 已生成修复预览 ${String(ev.case_id || '')}`
+  }
+  if (t === 'trial_repair_applied') {
+    return `[repair] 已应用修复 ${String(ev.case_id || '')}`
+  }
+  if (t === 'trial_repair_discarded') {
+    return `[repair] 已放弃修复预览`
+  }
   if (t === 'trial_done') {
     const st = String(ev.status || '')
     const err = String(ev.error || '')
@@ -237,6 +276,23 @@ function formatEventLine(ev: Record<string, unknown>): string | null {
   if (t === 'done') return `[done] status=${String(ev.status || '')}`
   if (t === 'error') return `[error] ${String(ev.message || '')}`
   return null
+}
+
+const TRIAL_EVENT_TYPES = new Set([
+  'trial_start',
+  'trial_step',
+  'trial_done',
+  'trial_repair_start',
+  'trial_repair_preview',
+  'trial_repair_applied',
+  'trial_repair_discarded',
+])
+
+function isTrialStreamEvent(ev: Record<string, unknown>): boolean {
+  const t = String(ev.type || '')
+  if (TRIAL_EVENT_TYPES.has(t)) return true
+  if (t === 'log' && String(ev.node || '') === 'trial') return true
+  return false
 }
 
 function eventDedupeKey(ev: Record<string, unknown>): string {
@@ -282,6 +338,42 @@ function statusColor(s: string): string {
   return 'default'
 }
 
+type ScriptPhase = 'exploring' | 'draft' | 'archive'
+
+const HISTORY_REOPEN_STATUSES = new Set(['cancelled', 'confirmed', 'done', 'error'])
+
+function sessionHasScriptDraft(
+  session: UiAgentSession | null,
+  scripts: CaseScript[],
+): boolean {
+  if (scripts.some((c) => (c.code || '').trim())) return true
+  return Boolean((session?.playwright_code || '').trim())
+}
+
+function scriptPhaseOf(session: UiAgentSession | null, hasScriptDraft: boolean): ScriptPhase {
+  if (!session) return 'archive'
+  const st = session.status
+  if (st === 'running' || st === 'awaiting_human') return 'exploring'
+  if (st === 'awaiting_confirm' || (st === 'error' && hasScriptDraft)) return 'draft'
+  return 'archive'
+}
+
+function scriptModalReadonlyHint(phase: ScriptPhase, status?: string): string {
+  if (phase === 'exploring') return '探索进行中，脚本仅供预览；完成或停止后可编辑。'
+  if (phase === 'archive') {
+    if (status === 'confirmed') {
+      return '会话已确认（只读）；点工具栏「编辑」可改脚本、试跑或再次导入。'
+    }
+    if (status === 'done') {
+      return '会话已结束（只读）；点工具栏「编辑」可改脚本、试跑或导入。'
+    }
+    if (status === 'cancelled') return '会话已取消写入；点工具栏「编辑」后可试跑与导入。'
+    if (status === 'error') return '会话失败归档（只读）；点工具栏「编辑」可恢复草稿后继续。'
+    return '当前无可用草稿，仅可查看脚本。'
+  }
+  return ''
+}
+
 export default function UiScenarioAgent() {
   const { message } = App.useApp()
   const { projectId } = useParams()
@@ -314,6 +406,15 @@ export default function UiScenarioAgent() {
   const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null)
+  const [writeSelectedIds, setWriteSelectedIds] = useState<string[]>([])
+  const [importCreateSuite, setImportCreateSuite] = useState(true)
+  const [importDialogOpen, setImportDialogOpen] = useState(false)
+  const [importDialogMode, setImportDialogMode] = useState<'all' | 'selected'>('all')
+  const [importSuiteName, setImportSuiteName] = useState('')
+  const [importSuiteDescription, setImportSuiteDescription] = useState('')
+  const [importSuiteEnvId, setImportSuiteEnvId] = useState<number | undefined>()
+  const [importSuiteBrowsers, setImportSuiteBrowsers] = useState<string[]>([])
+  const [importSuiteStopOnFail, setImportSuiteStopOnFail] = useState(true)
   const [scriptModal, setScriptModal] = useState<{ id: string; name: string; code: string } | null>(
     null,
   )
@@ -323,6 +424,16 @@ export default function UiScenarioAgent() {
   const scriptReviseScrollRef = useRef<HTMLDivElement | null>(null)
   const [trialHeaded, setTrialHeaded] = useState(true)
   const [trialBusy, setTrialBusy] = useState(false)
+  const [scriptModalTab, setScriptModalTab] = useState<'chat' | 'trial'>('chat')
+  const [repairPreviewBusy, setRepairPreviewBusy] = useState(false)
+  const [repairPanelOpen, setRepairPanelOpen] = useState(false)
+  const [repairViewMode, setRepairViewMode] = useState<'diff' | 'edit'>('diff')
+  const [repairBefore, setRepairBefore] = useState('')
+  const [repairDraft, setRepairDraft] = useState('')
+  const [acceptedRepairHunkKeys, setAcceptedRepairHunkKeys] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const [repairChatExpanded, setRepairChatExpanded] = useState(false)
   /** False until last-session restore attempt finishes for current project. */
   const [sessionReady, setSessionReady] = useState(false)
   const { collapsed: chatCollapsed, toggleCollapsed: toggleChatCollapsed } = useAgentChatCollapsed(
@@ -386,16 +497,10 @@ export default function UiScenarioAgent() {
     return items.filter((c) => c.title.toLowerCase().includes(q))
   }, [cases.data, caseFilter])
 
-  const awaiting = session?.status === 'awaiting_confirm' && !busy
   const waitingHuman = session?.status === 'awaiting_human'
   const finished =
     session != null && ['confirmed', 'cancelled', 'done'].includes(session.status)
   const canStart = !session && !busy && sessionReady
-  const canChat =
-    awaiting || waitingHuman || (session?.status === 'error' && !busy)
-  const canEditEnv = canStart || awaiting || (session?.status === 'error' && !busy)
-  /** After stop (error), allow retuning layout / case / headed / auth before re-explore. */
-  const canTuneExplore = canStart || (session?.status === 'error' && !busy)
   const exploring = session?.status === 'running' || waitingHuman
   const restoring = !sessionReady && !session
 
@@ -433,6 +538,25 @@ export default function UiScenarioAgent() {
     session?.playwright_code,
   ])
 
+  const hasScriptDraft = useMemo(
+    () => sessionHasScriptDraft(session, caseScripts),
+    [session, caseScripts],
+  )
+  const scriptPhase = useMemo(
+    () => scriptPhaseOf(session, hasScriptDraft),
+    [session, hasScriptDraft],
+  )
+  const canEditScript = scriptPhase === 'draft'
+  const showSessionEdit =
+    Boolean(session) &&
+    hasScriptDraft &&
+    !canEditScript &&
+    HISTORY_REOPEN_STATUSES.has(session?.status || '')
+  const canChat = canEditScript || waitingHuman
+  const canEditEnv = canStart || canEditScript
+  /** After stop (error), allow retuning layout / case / headed / auth before re-explore. */
+  const canTuneExplore = canStart || canEditScript
+
   const activeCase = useMemo(() => {
     if (!caseScripts.length) return null
     const hit = caseScripts.find((c) => c.id === selectedCaseId)
@@ -452,6 +576,74 @@ export default function UiScenarioAgent() {
     (session?.dry_run_status === 'failed' || session?.dry_run_status === 'error') &&
     Boolean(trialMeta?.failure)
   const canRepairTrial = hasRepairFailure && repairAttempts < 2
+  const serverRepairPreview = trialMeta?.repair_preview
+  const scriptModalInRepair = Boolean(
+    repairPanelOpen &&
+      trialMeta?.case_id &&
+      scriptModal?.id &&
+      trialMeta.case_id === scriptModal.id,
+  )
+  const scriptModalTrialReady = Boolean(
+    session?.dry_run_status &&
+      trialMeta &&
+      (!scriptModal?.id || trialMeta.case_id === scriptModal.id),
+  )
+  const trialTabFailureSummary = useMemo(
+    () =>
+      scriptModalTrialReady
+        ? trialFailureSummaryForLabel(trialMeta, session?.dry_run_status, session?.dry_run_error)
+        : null,
+    [scriptModalTrialReady, trialMeta, session?.dry_run_status, session?.dry_run_error],
+  )
+  const repairDiffLines = useMemo(() => {
+    if (!repairPanelOpen && !serverRepairPreview?.after) return []
+    const before = repairBefore || serverRepairPreview?.before || ''
+    const after = repairDraft || serverRepairPreview?.after || ''
+    return lineDiff(before, after)
+  }, [repairPanelOpen, repairBefore, repairDraft, serverRepairPreview?.before, serverRepairPreview?.after])
+
+  const effectiveCodeForCase = useMemo(() => {
+    return (caseId: string, rowCode: string) => {
+      const base = (rowCode || '').trim()
+      if (scriptModal?.id === caseId && (scriptModal.code || '').trim()) {
+        return scriptModal.code.trim()
+      }
+      const activeId = selectedCaseId || activeCase?.id
+      if (
+        caseId === activeId &&
+        scriptBound.id === (session?.id ?? null) &&
+        scriptBound.text.trim()
+      ) {
+        return scriptBound.text.trim()
+      }
+      return base
+    }
+  }, [
+    scriptModal,
+    selectedCaseId,
+    activeCase?.id,
+    scriptBound.id,
+    scriptBound.text,
+    session?.id,
+  ])
+
+  const writableCaseIds = useMemo(() => {
+    return caseScripts
+      .map((row, idx) => {
+        const id = row.id || `UC-${idx + 1}`
+        const code = effectiveCodeForCase(id, String(row.code || ''))
+        return isRunnableUiScript(code) ? id : null
+      })
+      .filter((id): id is string => Boolean(id))
+  }, [caseScripts, effectiveCodeForCase])
+
+  useEffect(() => {
+    if (!canEditScript) {
+      setWriteSelectedIds([])
+      return
+    }
+    setWriteSelectedIds((prev) => prev.filter((id) => writableCaseIds.includes(id)))
+  }, [canEditScript, writableCaseIds.join('|')])
 
   useEffect(() => {
     if (!caseScripts.length) {
@@ -630,6 +822,7 @@ export default function UiScenarioAgent() {
 
   function ingestEvents(events: Array<Record<string, unknown>>) {
     events.forEach((ev) => {
+      if (isTrialStreamEvent(ev)) return
       const line = formatEventLine(ev)
       if (!line) return
       const key = eventDedupeKey(ev)
@@ -778,7 +971,7 @@ export default function UiScenarioAgent() {
       } else if (refreshed.status === 'awaiting_confirm') {
         pushNotice(
           'assistant',
-          '左侧可编辑脚本。可继续对话修改，确认后才会写入 UI 用例。',
+          '左侧可编辑脚本：勾选批量试跑，或点「查看脚本」单条试跑；修改满意后再导入 UI 用例。',
         )
       }
     } catch (e) {
@@ -809,6 +1002,51 @@ export default function UiScenarioAgent() {
       code,
       text: code,
     })
+  }
+
+  function openScriptModalForCase(updated: UiAgentSession, caseId: string, codeOverride?: string) {
+    const rows = Array.isArray(updated.plan?.case_scripts) ? updated.plan!.case_scripts! : []
+    const hit = rows.find((c) => c.id === caseId)
+    const name = hit?.name || caseId
+    const code = (codeOverride || codeForCase(updated, caseId)).trim()
+    if (!code) return
+    setSelectedCaseId(caseId)
+    setScriptModal({ id: caseId, name, code })
+    setScriptReviseInput('')
+    setScriptReviseChat([
+      {
+        id: 'script-welcome',
+        role: 'assistant',
+        content:
+          '用自然语言描述要改的地方，例如：「登录改用 getByRole」「去掉重复点击标题」。改完左侧脚本会同步更新。',
+      },
+    ])
+    setScriptBound({ id: updated.id, code, text: code })
+    const trial = updated.plan?._trial
+    const st = updated.dry_run_status
+    if (
+      st &&
+      st !== 'running' &&
+      trial?.case_id === caseId &&
+      (st === 'failed' || st === 'error')
+    ) {
+      setScriptModalTab('trial')
+    }
+  }
+
+  useEffect(() => {
+    if (!scriptModal) {
+      setScriptModalTab('chat')
+    }
+  }, [scriptModal])
+
+  function trialStatusTag(caseId: string): { color: string; label: string } | null {
+    const trialId = trialMeta?.case_id
+    if (!session?.dry_run_status || !trialId || trialId !== caseId) return null
+    const st = session.dry_run_status
+    if (st === 'passed') return { color: 'success', label: '试跑通过' }
+    if (st === 'running') return { color: 'processing', label: '试跑中' }
+    return { color: 'error', label: '试跑未通过' }
   }
 
   async function sendRevise(content: string, opts?: { caseId?: string }) {
@@ -874,7 +1112,7 @@ export default function UiScenarioAgent() {
 
   async function sendScriptModalRevise() {
     const text = scriptReviseInput.trim()
-    if (!session || !scriptModal || !text || scriptReviseBusy || !awaiting) return
+    if (!session || !scriptModal || !text || scriptReviseBusy || !canEditScript) return
     const caseId = scriptModal.id
     const userBubble: ChatBubble = {
       id: `script-u-${Date.now()}`,
@@ -980,15 +1218,21 @@ export default function UiScenarioAgent() {
     })
   }
 
-  async function trialRun(opts?: { caseId?: string; code?: string }) {
-    if (!session) return
+  async function trialRun(opts?: {
+    caseId?: string
+    code?: string
+    quietSuccess?: boolean
+    openModalOnPass?: boolean
+    retainTrialBusy?: boolean
+  }): Promise<'passed' | 'failed' | null> {
+    if (!session) return null
     const caseId = opts?.caseId || scriptModal?.id || selectedCaseId || ''
     const code = (opts?.code ?? scriptModal?.code ?? scriptDraft).trim()
     if (!code) {
-      message.warning('没有可试跑的脚本')
-      return
+      if (!opts?.retainTrialBusy) message.warning('没有可试跑的脚本')
+      return null
     }
-    setTrialBusy(true)
+    if (!opts?.retainTrialBusy) setTrialBusy(true)
     try {
       const started = await apiJson<UiAgentSession>(
         `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/trial-run`,
@@ -1004,85 +1248,306 @@ export default function UiScenarioAgent() {
       setSession(started)
       ingestEvents(started.events || [])
       const settled = await waitUntilTrialSettled(started.id)
-      if (settled.dry_run_status === 'passed') {
-        message.success(`试跑 ${caseId || ''} 通过`)
-      } else {
-        const err = settled.dry_run_error || '试跑失败'
-        message.error(err)
+      setSession(settled)
+      const resolvedId =
+        settled.plan?._trial?.case_id || caseId || scriptModal?.id || selectedCaseId || ''
+      const passed = settled.dry_run_status === 'passed'
+      const openOnPass = opts?.openModalOnPass !== false
+      if (resolvedId && (passed ? openOnPass : true)) {
+        openScriptModalForCase(settled, resolvedId, code)
+        syncScriptModalFromSession(settled, resolvedId)
+        setScriptModalTab('trial')
       }
+      if (passed) {
+        if (!opts?.quietSuccess) {
+          message.success(`试跑 ${resolvedId || ''} 通过`)
+        }
+        return 'passed'
+      }
+      message.error(formatTrialFailMessage(resolvedId, settled.dry_run_error || ''), 8)
+      return 'failed'
     } catch (e) {
       message.error(errText(e))
-      pushNotice('system', errText(e))
+      return null
     } finally {
       stopPoll()
-      setTrialBusy(false)
+      if (!opts?.retainTrialBusy) setTrialBusy(false)
     }
   }
 
-  async function repairTrial() {
-    if (!session || !trialMeta?.case_id) return
+  async function trialRunBatch(caseIds: string[]) {
+    if (!session) return
+    const items = buildCaseOverrides(caseIds)
+    if (!items.length) {
+      message.warning('没有可试跑的脚本')
+      return
+    }
     setTrialBusy(true)
     try {
-      const started = await apiJson<UiAgentSession>(
-        `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/trial-repair`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ case_id: trialMeta.case_id }),
-        },
-      )
-      setSession(started)
-      ingestEvents(started.events || [])
-      const settled = await waitUntilTrialSettled(started.id)
-      setScriptBound({ id: null, code: '', text: '' })
-      syncScriptModalFromSession(settled, trialMeta.case_id)
-      if (settled.dry_run_status === 'passed') {
-        message.success(`AI 修复后试跑 ${trialMeta.case_id} 通过`)
-      } else {
-        const err = settled.dry_run_error || 'AI 修复后仍未通过'
-        message.error(err)
+      let passed = 0
+      for (const item of items) {
+        const result = await trialRun({
+          caseId: item.id,
+          code: item.code,
+          quietSuccess: true,
+          openModalOnPass: false,
+          retainTrialBusy: true,
+        })
+        if (result !== 'passed') return
+        passed += 1
       }
-    } catch (e) {
-      message.error(errText(e))
-      pushNotice('system', errText(e))
+      message.success(`试跑 ${passed} 条全部通过`)
     } finally {
       stopPoll()
       setTrialBusy(false)
     }
   }
 
-  async function confirmAction(action: 'confirm' | 'cancel') {
+  function hydrateRepairPreview(sess: UiAgentSession) {
+    const preview = sess.plan?._trial?.repair_preview
+    if (!preview?.after) return
+    setRepairBefore(preview.before || '')
+    setRepairDraft(preview.after || '')
+    setAcceptedRepairHunkKeys(new Set())
+    setRepairViewMode('diff')
+    setRepairPanelOpen(true)
+    setRepairChatExpanded(false)
+  }
+
+  useEffect(() => {
+    if (serverRepairPreview?.after && serverRepairPreview.status === 'pending') {
+      setRepairBefore(serverRepairPreview.before || '')
+      setRepairDraft(serverRepairPreview.after || '')
+      setRepairPanelOpen(true)
+      setRepairChatExpanded(false)
+    }
+  }, [session?.id, serverRepairPreview?.after, serverRepairPreview?.before, serverRepairPreview?.status])
+
+  async function previewTrialRepair(caseId: string) {
     if (!session) return
+    setRepairPreviewBusy(true)
+    try {
+      const updated = await apiJson<UiAgentSession>(
+        `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/trial-repair/preview`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ case_id: caseId }),
+        },
+      )
+      setSession(updated)
+      ingestEvents(updated.events || [])
+      hydrateRepairPreview(updated)
+      const issues = updated.plan?._trial?.repair_preview?.issues || []
+      if (issues.length) {
+        message.warning('修复建议可能不完整，请仔细检查 diff 后再应用')
+      } else {
+        message.success('已生成 AI 修复预览')
+      }
+    } catch (e) {
+      message.error(errText(e))
+    } finally {
+      setRepairPreviewBusy(false)
+    }
+  }
+
+  async function discardTrialRepairPreview() {
+    if (!session) return
+    setRepairPreviewBusy(true)
+    try {
+      const updated = await apiJson<UiAgentSession>(
+        `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/trial-repair/discard`,
+        { method: 'POST' },
+      )
+      setSession(updated)
+      setRepairPanelOpen(false)
+      setRepairBefore('')
+      setRepairDraft('')
+      setAcceptedRepairHunkKeys(new Set())
+      setRepairChatExpanded(false)
+    } catch (e) {
+      message.error(errText(e))
+    } finally {
+      setRepairPreviewBusy(false)
+    }
+  }
+
+  async function applyTrialRepair(caseId: string, thenRun: boolean) {
+    if (!session) return
+    const script = repairDraft.trim()
+    if (!isRunnableUiScript(script)) {
+      message.warning('脚本缺少可执行的 run 函数')
+      return
+    }
+    setRepairPreviewBusy(true)
+    try {
+      const applied = await apiJson<UiAgentSession>(
+        `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/trial-repair/apply`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ script }),
+        },
+      )
+      setSession(applied)
+      ingestEvents(applied.events || [])
+      setRepairPanelOpen(false)
+      setRepairBefore('')
+      setRepairDraft('')
+      setAcceptedRepairHunkKeys(new Set())
+      setRepairChatExpanded(false)
+      openScriptModalForCase(applied, caseId, script)
+      syncScriptModalFromSession(applied, caseId)
+      message.success(`已应用 AI 修复到 ${caseId}`)
+      if (thenRun) {
+        await trialRun({ caseId, code: script })
+      }
+    } catch (e) {
+      message.error(errText(e))
+    } finally {
+      setRepairPreviewBusy(false)
+    }
+  }
+
+  function handleRepairAcceptHunk(_hunkIndex: number, key: string) {
+    setAcceptedRepairHunkKeys((prev) => {
+      const next = new Set(prev)
+      next.add(key)
+      return next
+    })
+  }
+
+  function handleRepairRejectHunk(hunkIndex: number) {
+    const lines =
+      repairDiffLines.length > 0
+        ? repairDiffLines
+        : lineDiff(repairBefore, repairDraft)
+    const nextScript = applyHunkDecision(lines, hunkIndex, 'reject')
+    setRepairDraft(nextScript)
+    setAcceptedRepairHunkKeys(new Set())
+  }
+
+  function buildCaseOverrides(ids: string[]) {
+    return ids
+      .map((caseId) => {
+        const idx = caseScripts.findIndex(
+          (row, i) => (row.id || `UC-${i + 1}`) === caseId,
+        )
+        const row = idx >= 0 ? caseScripts[idx] : null
+        const code = row ? effectiveCodeForCase(caseId, String(row.code || '')) : ''
+        return { id: caseId, code }
+      })
+      .filter((item) => isRunnableUiScript(item.code))
+  }
+
+  type ImportSuiteOpts = {
+    name: string
+    description: string
+    env_id?: number
+    browsers: string[]
+    stop_on_fail: boolean
+  }
+
+  function defaultImportSuiteName(): string {
+    return (
+      session?.plan?.case_name?.trim() ||
+      session?.plan?.goal?.trim() ||
+      (session ? `UI Agent 会话 #${session.id}` : '')
+    )
+  }
+
+  function openImportDialog(mode: 'all' | 'selected') {
+    setImportDialogMode(mode)
+    setImportCreateSuite(true)
+    setImportSuiteName(defaultImportSuiteName())
+    setImportSuiteDescription('')
+    setImportSuiteEnvId(envId ?? selectedEnv?.id)
+    setImportSuiteBrowsers([])
+    setImportSuiteStopOnFail(true)
+    setImportDialogOpen(true)
+  }
+
+  function submitImportDialog() {
+    const count =
+      importDialogMode === 'all' ? writableCaseIds.length : writeSelectedIds.length
+    if (!count) {
+      message.warning('没有可写入的脚本')
+      return
+    }
+    if (importCreateSuite && !importSuiteName.trim()) {
+      message.warning('请填写套件名称')
+      return
+    }
+    const mode = importDialogMode === 'all' ? 'all' : writeSelectedIds
+    const suiteOpts: ImportSuiteOpts | undefined = importCreateSuite
+      ? {
+          name: importSuiteName,
+          description: importSuiteDescription,
+          env_id: importSuiteEnvId,
+          browsers: importSuiteBrowsers,
+          stop_on_fail: importSuiteStopOnFail,
+        }
+      : undefined
+    setImportDialogOpen(false)
+    void confirmWrite(mode, importCreateSuite, suiteOpts)
+  }
+
+  async function confirmWrite(
+    mode: 'all' | string[],
+    createSuite: boolean,
+    suiteOpts?: ImportSuiteOpts,
+  ) {
+    if (!session) return
+    const ids = mode === 'all' ? writableCaseIds : mode.filter((id) => writableCaseIds.includes(id))
+    if (!ids.length) {
+      message.warning('没有可写入的脚本')
+      return
+    }
     setBusy(true)
     try {
+      const payload: Record<string, unknown> = {
+        action: 'confirm',
+        status: 'ready',
+        create_suite: createSuite,
+        case_ids: mode === 'all' ? undefined : ids,
+        case_overrides: buildCaseOverrides(ids),
+      }
+      if (createSuite && suiteOpts) {
+        const name = suiteOpts.name.trim()
+        if (name) payload.suite_name = name
+        const desc = suiteOpts.description.trim()
+        if (desc) payload.suite_description = desc
+        if (suiteOpts.env_id != null) payload.suite_env_id = suiteOpts.env_id
+        if (suiteOpts.browsers.length) payload.suite_browsers = suiteOpts.browsers
+        payload.suite_stop_on_fail = suiteOpts.stop_on_fail
+      }
       const result = await apiJson<UiAgentSession>(
         `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${session.id}/confirm`,
         {
           method: 'POST',
-          body: JSON.stringify({
-            action,
-            script: action === 'confirm' ? scriptDraft : undefined,
-            status: 'ready',
-          }),
+          body: JSON.stringify(payload),
         },
       )
       setSession(result)
       ingestEvents(result.events || [])
       void refreshSessionList()
-      if (action === 'confirm' && result.saved_ui_case_id) {
+      if (result.saved_ui_case_id) {
         qc.invalidateQueries({ queryKey: ['ui-cases', pid] })
+        if (result.saved_ui_suite_id != null) {
+          qc.invalidateQueries({ queryKey: ['ui-suites', pid] })
+        }
         const multi = result.plan?.saved_ui_case_ids
-        const ids =
+        const label =
           Array.isArray(multi) && multi.length
             ? multi.map((n) => `#${n}`).join('、')
             : `#${result.saved_ui_case_id}`
-        message.success(`已写入 UI 用例 ${ids}`)
-        pushNotice('assistant', `已确认并写入 UI 用例 ${ids}。`)
-      } else if (action === 'cancel') {
-        message.info('已取消')
-        pushNotice('assistant', '已取消本次会话，未写入 UI 用例。可点「新会话」重新开始。')
+        const suiteLabel =
+          result.saved_ui_suite_id != null
+            ? `，已创建 UI 套件 #${result.saved_ui_suite_id}`
+            : ''
+        message.success(`已写入 UI 用例 ${label}${suiteLabel}`)
+        pushNotice('assistant', `已写入 UI 用例 ${label}${suiteLabel}。`)
       } else if (result.status === 'error') {
-        message.error(result.error_message || '确认失败')
-        pushNotice('system', result.error_message || '确认失败')
+        message.error(result.error_message || '写入失败')
+        pushNotice('system', result.error_message || '写入失败')
       }
     } catch (e) {
       message.error(errText(e))
@@ -1090,6 +1555,39 @@ export default function UiScenarioAgent() {
     } finally {
       setBusy(false)
     }
+  }
+
+  async function reopenDraftAt(id: number) {
+    const result = await apiJson<UiAgentSession>(
+      `/api/v1/projects/${pid}/ui-scenario-agent/sessions/${id}/reopen`,
+      { method: 'POST', body: '{}' },
+    )
+    setSession(result)
+    ingestEvents(result.events || [])
+    void refreshSessionList()
+    return result
+  }
+
+  async function reopenDraft() {
+    if (!session) return
+    setBusy(true)
+    try {
+      await reopenDraftAt(session.id)
+      message.success('已进入编辑，可试跑或使用一键/批量导入')
+      pushNotice('assistant', '已恢复为草稿，可试跑或导入 UI 用例。')
+    } catch (e) {
+      message.error(errText(e))
+      pushNotice('system', errText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function toggleWriteSelected(caseId: string, checked: boolean) {
+    setWriteSelectedIds((prev) => {
+      if (checked) return prev.includes(caseId) ? prev : [...prev, caseId]
+      return prev.filter((id) => id !== caseId)
+    })
   }
 
   function resetSession() {
@@ -1108,15 +1606,18 @@ export default function UiScenarioAgent() {
     setAuthMode('follow')
     setTestcaseIds([])
     setCaseFilter('')
+    setWriteSelectedIds([])
     setSessionReady(true)
     if (Number.isFinite(pid)) {
       writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
     }
   }
 
-  async function loadSession(id: number, opts?: { quiet?: boolean; force?: boolean }) {
-    if (!opts?.force && (busy || session?.id === id)) return
-    if (opts?.force && session?.id === id) return
+  async function loadSession(
+    id: number,
+    opts?: { quiet?: boolean; force?: boolean },
+  ): Promise<UiAgentSession | undefined> {
+    if (!opts?.force && (busy || session?.id === id)) return undefined
     stopPoll()
     pinChatAndLogsToBottom()
     setBusy(true)
@@ -1149,8 +1650,24 @@ export default function UiScenarioAgent() {
       setAccountName(s.account_name || undefined)
       ingestEvents(s.events || [])
       if (!opts?.quiet) {
-        if (['confirmed', 'cancelled', 'done'].includes(s.status)) {
-          pushNotice('assistant', '已打开历史会话（只读）。可点「新会话」重新开始。')
+        const openedDraft =
+          (Array.isArray(s.plan?.case_scripts) &&
+            s.plan.case_scripts.some((c) => (c.code || '').trim())) ||
+          Boolean(s.playwright_code?.trim())
+        if (s.status === 'cancelled') {
+          pushNotice(
+            'assistant',
+            openedDraft
+              ? '该会话曾取消写入；点工具栏「编辑」可继续试跑与导入。'
+              : '已打开已取消会话（只读）。可点「新会话」重新开始。',
+          )
+        } else if (['confirmed', 'done'].includes(s.status)) {
+          pushNotice(
+            'assistant',
+            openedDraft
+              ? '已打开历史会话（只读）。点工具栏「编辑」可改脚本、试跑或导入。'
+              : '已打开历史会话（只读）。可点「新会话」重新开始。',
+          )
         } else if (s.status === 'error') {
           pushNotice('assistant', '已打开失败会话，可继续描述并重新探索。')
         } else if (s.status === 'awaiting_confirm') {
@@ -1170,8 +1687,10 @@ export default function UiScenarioAgent() {
           void refreshSessionList()
         })
       }
+      return s
     } catch (e) {
       if (!opts?.quiet) message.error(errText(e))
+      return undefined
     } finally {
       setBusy(false)
       setHistoryLoading(false)
@@ -1440,28 +1959,144 @@ export default function UiScenarioAgent() {
         ? selectedCaseTitles[0]
         : `${selectedCaseTitles[0]} 等 ${selectedCaseTitles.length} 条`
 
+  const importDialogCount =
+    importDialogMode === 'all' ? writableCaseIds.length : writeSelectedIds.length
+  const importOkDisabled =
+    !importDialogCount || busy || (importCreateSuite && !importSuiteName.trim())
+
   return (
     <div className="api-scenario-agent-page">
       <PageBanner title="UI 自动化 Agent" />
+      <Modal
+        title={`导入 ${importDialogCount} 条到 UI 用例`}
+        open={importDialogOpen}
+        okText="导入"
+        cancelText="取消"
+        confirmLoading={busy}
+        okButtonProps={{ disabled: importOkDisabled }}
+        onOk={submitImportDialog}
+        onCancel={() => setImportDialogOpen(false)}
+        destroyOnClose
+        width={480}
+      >
+        <Checkbox
+          checked={importCreateSuite}
+          onChange={(e) => setImportCreateSuite(e.target.checked)}
+          style={{ marginBottom: importCreateSuite ? 12 : 0 }}
+        >
+          同时创建 1 个 UI 套件（按当前列表顺序）
+        </Checkbox>
+        {importCreateSuite ? (
+          <div className="ui-agent-import-suite-form">
+            <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+              套件信息
+            </Typography.Text>
+            <div style={{ marginBottom: 12 }}>
+              <Typography.Text style={{ display: 'block', marginBottom: 4 }}>
+                名称 <Typography.Text type="danger">*</Typography.Text>
+              </Typography.Text>
+              <Input
+                value={importSuiteName}
+                onChange={(e) => setImportSuiteName(e.target.value)}
+                placeholder="套件名称"
+                maxLength={512}
+              />
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <Typography.Text style={{ display: 'block', marginBottom: 4 }}>
+                描述
+              </Typography.Text>
+              <Input.TextArea
+                value={importSuiteDescription}
+                onChange={(e) => setImportSuiteDescription(e.target.value)}
+                placeholder="选填；留空则使用默认说明"
+                rows={2}
+                maxLength={2000}
+              />
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <Typography.Text style={{ display: 'block', marginBottom: 4 }}>
+                默认环境
+              </Typography.Text>
+              <Select
+                allowClear
+                style={{ width: '100%' }}
+                value={importSuiteEnvId}
+                onChange={(v) => setImportSuiteEnvId(v)}
+                placeholder="未选择则使用会话环境"
+                options={(envs.data?.items ?? []).map((e) => ({
+                  value: e.id,
+                  label: e.is_default ? `${e.name}（默认）` : e.name,
+                }))}
+              />
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <Typography.Text style={{ display: 'block', marginBottom: 4 }}>
+                浏览器矩阵
+              </Typography.Text>
+              <Select
+                mode="multiple"
+                allowClear
+                style={{ width: '100%' }}
+                value={importSuiteBrowsers}
+                onChange={(v) => setImportSuiteBrowsers(v)}
+                placeholder="不选则执行时使用默认浏览器"
+                options={[
+                  { value: 'chromium', label: 'Chromium' },
+                  { value: 'firefox', label: 'Firefox' },
+                  { value: 'webkit', label: 'WebKit' },
+                ]}
+              />
+            </div>
+            <Space>
+              <Switch
+                checked={importSuiteStopOnFail}
+                onChange={setImportSuiteStopOnFail}
+                checkedChildren="失败即停"
+                unCheckedChildren="继续"
+              />
+              <Typography.Text type="secondary">失败即停止后续用例</Typography.Text>
+            </Space>
+          </div>
+        ) : null}
+      </Modal>
       <div className="api-scenario-agent-split">
         <aside className="api-scenario-agent-plan card">
-          <div className="api-scenario-agent-chat-toolbar">
+          <div className="api-scenario-agent-chat-toolbar api-scenario-agent-plan-toolbar">
             <Typography.Text strong>
               {session?.plan?.case_name || session?.plan?.goal || '探索计划 / 脚本'}
             </Typography.Text>
-            {awaiting && (
-              <Space size="small">
+            {showSessionEdit && (
+              <Button size="small" type="primary" loading={busy} onClick={() => void reopenDraft()}>
+                编辑
+              </Button>
+            )}
+            {canEditScript && (
+              <Space size="small" wrap>
                 <Button
                   size="small"
                   type="primary"
-                  disabled={!scriptDraft.trim()}
+                  disabled={!writableCaseIds.length || busy}
                   loading={busy}
-                  onClick={() => void confirmAction('confirm')}
+                  onClick={() => openImportDialog('all')}
                 >
-                  确认写入用例
+                  一键导入
                 </Button>
-                <Button size="small" onClick={() => void confirmAction('cancel')}>
-                  取消
+                <Button
+                  size="small"
+                  disabled={!writeSelectedIds.length || busy}
+                  loading={busy}
+                  onClick={() => openImportDialog('selected')}
+                >
+                  批量导入 ({writeSelectedIds.length})
+                </Button>
+                <Button
+                  size="small"
+                  disabled={!writeSelectedIds.length || trialBusy || busy}
+                  loading={trialBusy}
+                  onClick={() => void trialRunBatch(writeSelectedIds)}
+                >
+                  批量试跑 ({writeSelectedIds.length})
                 </Button>
               </Space>
             )}
@@ -1484,19 +2119,44 @@ export default function UiScenarioAgent() {
                 <div className="ui-agent-explore-report">
                   {showScriptUi && (
                     <div className="ui-agent-case-scripts">
-                      <Typography.Text strong style={{ fontSize: 12, flexShrink: 0 }}>
-                        用例脚本
-                      </Typography.Text>
+                      <div className="ui-agent-case-scripts-head">
+                        <Typography.Text strong style={{ fontSize: 12, flexShrink: 0 }}>
+                          用例脚本
+                        </Typography.Text>
+                        {canEditScript && writableCaseIds.length > 0 ? (
+                          <Space size={4} className="ui-agent-case-select-actions">
+                            <Button
+                              type="link"
+                              size="small"
+                              style={{ paddingInline: 0, fontSize: 12 }}
+                              onClick={() => setWriteSelectedIds([...writableCaseIds])}
+                            >
+                              全选
+                            </Button>
+                            <Button
+                              type="link"
+                              size="small"
+                              style={{ paddingInline: 0, fontSize: 12 }}
+                              onClick={() => setWriteSelectedIds([])}
+                            >
+                              全不选
+                            </Button>
+                          </Space>
+                        ) : null}
+                      </div>
                       <div className="ui-agent-case-list">
                         {caseScripts.map((row, idx) => {
                           const id = row.id || `UC-${idx + 1}`
                           const name = row.name || id
-                          const ready = Boolean(row.ready)
                           const code = String(row.code || '')
+                          const effectiveCode = effectiveCodeForCase(id, code)
+                          const writable = isRunnableUiScript(effectiveCode)
                           const selected = id === (activeCase?.id || selectedCaseId)
+                          const checked = writeSelectedIds.includes(id)
                           return (
                             <div
                               key={`${id}-${name}`}
+                              className={`ui-agent-case-row${selected ? ' is-selected' : ''}`}
                               role="button"
                               tabIndex={0}
                               onClick={() => {
@@ -1510,32 +2170,33 @@ export default function UiScenarioAgent() {
                                   setScriptBound({ id: session?.id ?? null, code: '', text: '' })
                                 }
                               }}
-                              style={{
-                                fontSize: 12,
-                                lineHeight: 1.45,
-                                padding: '6px 8px',
-                                background: selected
-                                  ? 'var(--ant-color-primary-bg, rgba(22,119,255,0.08))'
-                                  : 'var(--ant-color-fill-quaternary, rgba(0,0,0,0.02))',
-                                borderRadius: 6,
-                                cursor: 'pointer',
-                                border: selected
-                                  ? '1px solid var(--ant-color-primary, #1677ff)'
-                                  : '1px solid transparent',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                gap: 8,
-                              }}
                             >
+                              {canEditScript && writable ? (
+                                <Checkbox
+                                  className="ui-agent-case-row-check"
+                                  checked={checked}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => toggleWriteSelected(id, e.target.checked)}
+                                />
+                              ) : canEditScript ? (
+                                <span className="ui-agent-case-row-check is-placeholder" aria-hidden />
+                              ) : null}
                               <Space size={4} wrap style={{ flex: 1, minWidth: 0 }}>
                                 <Tag>{id}</Tag>
                                 <span style={{ wordBreak: 'break-word' }}>{name}</span>
-                                {ready && code.trim() ? (
-                                  <Tag color="success">已生成</Tag>
+                                {writable ? (
+                                  <Tag color="success">有脚本</Tag>
+                                ) : code.trim() ? (
+                                  <Tag>草稿</Tag>
                                 ) : (
                                   <Tag>未就绪</Tag>
                                 )}
+                                {(() => {
+                                  const trialTag = trialStatusTag(id)
+                                  return trialTag ? (
+                                    <Tag color={trialTag.color}>{trialTag.label}</Tag>
+                                  ) : null
+                                })()}
                               </Space>
                               {code.trim() ? (
                                 <Button
@@ -1575,6 +2236,11 @@ export default function UiScenarioAgent() {
                   )}
                   {report?.summary && (
                     <Space size={4} wrap style={{ marginBottom: 8 }}>
+                      {(report.summary.pages_visited ?? 0) > 0 ? (
+                        <Tag color="green">
+                          已记录 {report.summary.pages_visited} 页 · {report.summary.recon_controls ?? 0} 控件
+                        </Tag>
+                      ) : null}
                       <Tag>步骤 {report.summary.total_steps ?? 0}</Tag>
                       <Tag color="blue">PW {report.summary.playwright_steps ?? 0}</Tag>
                       <Tag color="purple">Mid {report.summary.midscene_steps ?? 0}</Tag>
@@ -1586,48 +2252,90 @@ export default function UiScenarioAgent() {
             <Modal
               title={scriptModal ? `${scriptModal.id} ${scriptModal.name}` : '用例脚本'}
               open={Boolean(scriptModal)}
+              centered
               onCancel={() => {
                 setScriptModal(null)
                 setScriptReviseInput('')
                 setScriptReviseChat([])
+                setRepairChatExpanded(false)
+                setScriptModalTab('chat')
               }}
               footer={[
-                <Space key="trial-mode" size="small" style={{ marginRight: 'auto' }}>
-                  <Switch
-                    size="small"
-                    checked={trialHeaded}
-                    onChange={setTrialHeaded}
-                    checkedChildren="有头"
-                    unCheckedChildren="无头"
-                    disabled={trialBusy || !awaiting}
-                  />
-                  <Button
-                    key="trial"
-                    loading={trialBusy}
-                    disabled={!scriptModal?.code?.trim() || !awaiting || trialBusy}
-                    onClick={() =>
-                      void trialRun({
-                        caseId: scriptModal?.id,
-                        code: scriptModal?.code,
-                      })
-                    }
-                  >
-                    试跑
-                  </Button>
-                {hasRepairFailure && trialMeta?.case_id === scriptModal?.id && (
-                  <Button
-                    key="repair"
-                    type="primary"
-                    loading={trialBusy}
-                    disabled={trialBusy || !canRepairTrial}
-                    onClick={() => void repairTrial()}
-                  >
-                    {canRepairTrial
-                      ? `AI 修复并重跑（${repairAttempts + 1}/2）`
-                      : 'AI 修复已达 2 轮上限'}
-                  </Button>
-                )}
-                </Space>,
+                scriptModalInRepair ? (
+                  <Space key="repair-actions" size="small" style={{ marginRight: 'auto' }}>
+                    <Button
+                      disabled={repairPreviewBusy}
+                      onClick={() => void discardTrialRepairPreview()}
+                    >
+                      放弃
+                    </Button>
+                    <Button
+                      type="primary"
+                      loading={repairPreviewBusy}
+                      disabled={!repairDraft.trim()}
+                      onClick={() => void applyTrialRepair(trialMeta!.case_id!, false)}
+                    >
+                      应用修改
+                    </Button>
+                    <Button
+                      type="primary"
+                      loading={repairPreviewBusy || trialBusy}
+                      disabled={!repairDraft.trim()}
+                      onClick={() => void applyTrialRepair(trialMeta!.case_id!, true)}
+                    >
+                      应用并试跑
+                    </Button>
+                  </Space>
+                ) : (
+                  <Space key="trial-mode" size="small" style={{ marginRight: 'auto' }}>
+                    <Switch
+                      size="small"
+                      checked={trialHeaded}
+                      onChange={setTrialHeaded}
+                      checkedChildren="有头"
+                      unCheckedChildren="无头"
+                      disabled={trialBusy || !canEditScript}
+                    />
+                    <Button
+                      key="trial"
+                      loading={trialBusy}
+                      disabled={!scriptModal?.code?.trim() || !canEditScript || trialBusy}
+                      onClick={() =>
+                        void trialRun({
+                          caseId: scriptModal?.id,
+                          code: scriptModal?.code,
+                        })
+                      }
+                    >
+                      试跑
+                    </Button>
+                    {hasRepairFailure && trialMeta?.case_id === scriptModal?.id && (
+                      <>
+                        <Button
+                          key="repair-preview"
+                          loading={repairPreviewBusy}
+                          disabled={trialBusy || repairPreviewBusy || !canRepairTrial}
+                          onClick={() => void previewTrialRepair(trialMeta.case_id!)}
+                        >
+                          {canRepairTrial
+                            ? `AI 修复（${repairAttempts + 1}/2）`
+                            : 'AI 修复已达 2 轮上限'}
+                        </Button>
+                        <Button
+                          key="repair-preview-run"
+                          type="primary"
+                          loading={repairPreviewBusy}
+                          disabled={trialBusy || repairPreviewBusy || !canRepairTrial}
+                          onClick={() => void previewTrialRepair(trialMeta.case_id!)}
+                        >
+                          {canRepairTrial
+                            ? `AI 修复并试跑（${repairAttempts + 1}/2）`
+                            : 'AI 修复已达 2 轮上限'}
+                        </Button>
+                      </>
+                    )}
+                  </Space>
+                ),
                 <Button
                   key="close"
                   onClick={() => {
@@ -1655,189 +2363,287 @@ export default function UiScenarioAgent() {
                 </Button>,
               ]}
               width={1080}
+              height="calc(100dvh - 48px)"
               destroyOnClose
-              className="ui-agent-script-modal"
+              styles={{
+                container: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  height: '100%',
+                  minHeight: 0,
+                  overflow: 'hidden',
+                },
+                body: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  flex: 1,
+                  minHeight: 0,
+                  overflow: 'hidden',
+                  paddingTop: 12,
+                },
+              }}
+              className={
+                scriptModalInRepair
+                  ? 'ui-agent-script-modal is-repair-mode'
+                  : 'ui-agent-script-modal'
+              }
             >
               <div className="ui-agent-script-modal-split">
                 <div className="ui-agent-script-modal-code">
-                  <ScriptCodeEditor
-                    className="ui-agent-script-monaco"
-                    value={scriptModal?.code || ''}
-                    readOnly={!awaiting}
-                    height="100%"
-                    onChange={
-                      awaiting
-                        ? (text) => {
-                            setScriptModal((prev) => (prev ? { ...prev, code: text } : prev))
-                            setScriptBound({
-                              id: session?.id ?? null,
-                              code: serverScript,
-                              text,
-                            })
-                          }
-                        : undefined
-                    }
-                  />
-                </div>
-                <div className="ui-agent-script-modal-chat">
-                  <div className="ui-agent-script-modal-chat-title">对话改脚本</div>
-                  <div className="ui-agent-script-modal-chat-list" ref={scriptReviseScrollRef}>
-                    {scriptReviseChat.map((m) => (
-                      <div
-                        key={m.id}
-                        className={`ui-agent-script-modal-bubble is-${m.role}`}
-                      >
-                        {m.content}
+                  {scriptModalInRepair ? (
+                    <div className="ui-agent-repair-pane">
+                      <div className="ui-agent-repair-pane-head">
+                        <Space size={8} wrap>
+                          <Typography.Text strong>AI 修复预览</Typography.Text>
+                          <Tag color="processing">第 {repairAttempts + 1}/2 轮</Tag>
+                        </Space>
+                        <Segmented
+                          size="small"
+                          value={repairViewMode}
+                          onChange={(v) => setRepairViewMode(v as 'diff' | 'edit')}
+                          options={[
+                            { label: '差异', value: 'diff' },
+                            { label: '编辑', value: 'edit' },
+                          ]}
+                        />
                       </div>
-                    ))}
-                    {scriptReviseBusy ? (
-                      <div className="ui-agent-script-modal-bubble is-assistant">正在修改脚本…</div>
-                    ) : null}
-                  </div>
-                  {awaiting ? (
-                    <div className="ui-agent-script-modal-chat-composer">
-                      <Input.TextArea
-                        value={scriptReviseInput}
-                        onChange={(e) => setScriptReviseInput(e.target.value)}
-                        placeholder='例如：登录改用 getByRole；去掉带日期的 getByText'
-                        autoSize={{ minRows: 2, maxRows: 4 }}
-                        disabled={scriptReviseBusy}
-                        onPressEnter={(e) => {
-                          if (!e.shiftKey) {
-                            e.preventDefault()
-                            void sendScriptModalRevise()
-                          }
-                        }}
-                      />
-                      <Button
-                        type="primary"
-                        size="small"
-                        loading={scriptReviseBusy}
-                        disabled={!scriptReviseInput.trim() || scriptReviseBusy}
-                        onClick={() => void sendScriptModalRevise()}
-                      >
-                        发送
-                      </Button>
+                      {(serverRepairPreview?.issues?.length || 0) > 0 ? (
+                        <Typography.Paragraph
+                          type="warning"
+                          className="ui-agent-repair-pane-warn"
+                        >
+                          修复建议可能不完整：{(serverRepairPreview?.issues || [])
+                            .slice(0, 3)
+                            .join('；')}
+                        </Typography.Paragraph>
+                      ) : null}
+                      <div className="ui-agent-repair-pane-body">
+                        {repairViewMode === 'diff' ? (
+                          <ScriptDiffView
+                            lines={repairDiffLines}
+                            acceptedKeys={acceptedRepairHunkKeys}
+                            onAcceptHunk={handleRepairAcceptHunk}
+                            onRejectHunk={handleRepairRejectHunk}
+                          />
+                        ) : (
+                          <ScriptCodeEditor
+                            className="ui-agent-script-monaco"
+                            value={repairDraft}
+                            height="100%"
+                            onChange={(text) => {
+                              setRepairDraft(text)
+                              setAcceptedRepairHunkKeys(new Set())
+                            }}
+                          />
+                        )}
+                      </div>
                     </div>
                   ) : (
-                    <div className="ui-agent-script-modal-chat-hint">
-                      会话非待确认状态时，仅可查看脚本。
-                    </div>
+                    <ScriptCodeEditor
+                      className="ui-agent-script-monaco"
+                      value={scriptModal?.code || ''}
+                      readOnly={!canEditScript}
+                      height="100%"
+                      onChange={
+                        canEditScript
+                          ? (text) => {
+                              setScriptModal((prev) => (prev ? { ...prev, code: text } : prev))
+                              setScriptBound({
+                                id: session?.id ?? null,
+                                code: serverScript,
+                                text,
+                              })
+                            }
+                          : undefined
+                      }
+                    />
                   )}
                 </div>
+                {scriptModalInRepair && !repairChatExpanded ? (
+                  <Tooltip title="展开对话改脚本">
+                    <button
+                      type="button"
+                      className="ui-agent-script-modal-chat-rail"
+                      onClick={() => setRepairChatExpanded(true)}
+                    >
+                      对话
+                    </button>
+                  </Tooltip>
+                ) : scriptModalInRepair ? (
+                  <div className="ui-agent-script-modal-chat">
+                    <div className="ui-agent-script-modal-chat-title">
+                      <span>对话改脚本</span>
+                      <Button type="link" size="small" onClick={() => setRepairChatExpanded(false)}>
+                        收起
+                      </Button>
+                    </div>
+                    <div className="ui-agent-script-modal-chat-list" ref={scriptReviseScrollRef}>
+                      {scriptReviseChat.map((m) => (
+                        <div
+                          key={m.id}
+                          className={`ui-agent-script-modal-bubble is-${m.role}`}
+                        >
+                          {m.content}
+                        </div>
+                      ))}
+                      {scriptReviseBusy ? (
+                        <div className="ui-agent-script-modal-bubble is-assistant">
+                          正在修改脚本…
+                        </div>
+                      ) : null}
+                    </div>
+                    {canEditScript ? (
+                      <div className="ui-agent-script-modal-chat-composer">
+                        <Input.TextArea
+                          value={scriptReviseInput}
+                          onChange={(e) => setScriptReviseInput(e.target.value)}
+                          placeholder="例如：登录改用 getByRole；去掉带日期的 getByText"
+                          autoSize={{ minRows: 4, maxRows: 8 }}
+                          disabled={scriptReviseBusy}
+                          onPressEnter={(e) => {
+                            if (!e.shiftKey) {
+                              e.preventDefault()
+                              void sendScriptModalRevise()
+                            }
+                          }}
+                        />
+                        <Button
+                          type="primary"
+                          size="small"
+                          loading={scriptReviseBusy}
+                          disabled={!scriptReviseInput.trim() || scriptReviseBusy}
+                          onClick={() => void sendScriptModalRevise()}
+                        >
+                          发送
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="ui-agent-script-modal-chat-hint">
+                        {scriptModalReadonlyHint(scriptPhase, session?.status)}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <Tabs
+                    className="ui-agent-script-modal-tabs"
+                    activeKey={scriptModalTab}
+                    onChange={(key) => setScriptModalTab(key as 'chat' | 'trial')}
+                    items={[
+                      {
+                        key: 'chat',
+                        label: '对话改脚本',
+                        children: (
+                          <div className="ui-agent-script-modal-chat ui-agent-script-modal-chat--in-tab">
+                            <div className="ui-agent-script-modal-chat-list" ref={scriptReviseScrollRef}>
+                              {scriptReviseChat.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className={`ui-agent-script-modal-bubble is-${m.role}`}
+                                >
+                                  {m.content}
+                                </div>
+                              ))}
+                              {scriptReviseBusy ? (
+                                <div className="ui-agent-script-modal-bubble is-assistant">
+                                  正在修改脚本…
+                                </div>
+                              ) : null}
+                            </div>
+                            {canEditScript ? (
+                              <div className="ui-agent-script-modal-chat-composer">
+                                <Input.TextArea
+                                  value={scriptReviseInput}
+                                  onChange={(e) => setScriptReviseInput(e.target.value)}
+                                  placeholder="例如：登录改用 getByRole；去掉带日期的 getByText"
+                                  autoSize={{ minRows: 4, maxRows: 8 }}
+                                  disabled={scriptReviseBusy}
+                                  onPressEnter={(e) => {
+                                    if (!e.shiftKey) {
+                                      e.preventDefault()
+                                      void sendScriptModalRevise()
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  type="primary"
+                                  size="small"
+                                  loading={scriptReviseBusy}
+                                  disabled={!scriptReviseInput.trim() || scriptReviseBusy}
+                                  onClick={() => void sendScriptModalRevise()}
+                                >
+                                  发送
+                                </Button>
+                              </div>
+                            ) : (
+                              <div className="ui-agent-script-modal-chat-hint">
+                                {scriptModalReadonlyHint(scriptPhase, session?.status)}
+                              </div>
+                            )}
+                          </div>
+                        ),
+                      },
+                      {
+                        key: 'trial',
+                        label: (
+                          <Tooltip
+                            title={trialTabFailureSummary || undefined}
+                            open={trialTabFailureSummary ? undefined : false}
+                          >
+                            <Space size={6}>
+                              <span>试跑明细</span>
+                              {scriptModalTrialReady && session?.dry_run_status === 'passed' ? (
+                                <Badge status="success" text="通过" />
+                              ) : null}
+                              {scriptModalTrialReady &&
+                              (session?.dry_run_status === 'failed' ||
+                                session?.dry_run_status === 'error') ? (
+                                <Badge status="error" text="失败" />
+                              ) : null}
+                              {scriptModalTrialReady && session?.dry_run_status === 'running' ? (
+                                <Badge status="processing" text="执行中" />
+                              ) : null}
+                            </Space>
+                          </Tooltip>
+                        ),
+                        disabled: !scriptModalTrialReady,
+                        children: scriptModalTrialReady && session ? (
+                          <TrialRunResult
+                            projectId={pid}
+                            sessionId={session.id}
+                            trial={trialMeta}
+                            status={session.dry_run_status}
+                            caseId={scriptModal?.id}
+                            errorMessage={session.dry_run_error}
+                            className="ui-agent-trial-result--in-modal"
+                            hideHead
+                            variant="modal"
+                          />
+                        ) : (
+                          <Typography.Text type="secondary">请先试跑，再在此查看执行明细。</Typography.Text>
+                        ),
+                      },
+                    ]}
+                  />
+                )}
               </div>
-              {session && (
-                <TrialRunResult
-                  projectId={pid}
-                  sessionId={session.id}
-                  trial={trialMeta}
-                  status={session.dry_run_status}
-                  caseId={scriptModal?.id}
-                />
-              )}
             </Modal>
           </div>
-          <div className="ui-agent-script-foot">
-            <div className="ui-agent-script-foot-row">
-              <Button
-                size="small"
-                disabled={!scriptDraft.trim()}
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(scriptDraft)
-                    message.success('已复制脚本')
-                  } catch {
-                    message.error('复制失败')
-                  }
-                }}
-              >
-                复制脚本
-              </Button>
-              {awaiting && (
-                <>
-                  <Switch
-                    size="small"
-                    checked={trialHeaded}
-                    onChange={setTrialHeaded}
-                    checkedChildren="有头"
-                    unCheckedChildren="无头"
-                    disabled={trialBusy}
-                  />
-                  <Button
-                    size="small"
-                    loading={trialBusy}
-                    disabled={!scriptDraft.trim() || trialBusy}
-                    onClick={() =>
-                      void trialRun({
-                        caseId: selectedCaseId || activeCase?.id || undefined,
-                        code: scriptDraft,
-                      })
-                    }
-                  >
-                    试跑
-                  </Button>
-                  {hasRepairFailure &&
-                    trialMeta?.case_id === (selectedCaseId || activeCase?.id) && (
-                      <Button
-                        size="small"
-                        type="primary"
-                        loading={trialBusy}
-                        disabled={trialBusy || !canRepairTrial}
-                        onClick={() => void repairTrial()}
-                      >
-                        {canRepairTrial
-                          ? `AI 修复并重跑（${repairAttempts + 1}/2）`
-                          : 'AI 修复已达 2 轮上限'}
-                      </Button>
-                    )}
-                </>
-              )}
-              {session?.dry_run_status && (
-                <Tag
-                  color={
-                    session.dry_run_status === 'passed'
-                      ? 'success'
-                      : session.dry_run_status === 'running'
-                        ? 'processing'
-                        : 'error'
-                  }
-                >
-                  试跑{' '}
-                  {session.dry_run_status === 'passed'
-                    ? '通过'
-                    : session.dry_run_status === 'running'
-                      ? '中'
-                      : session.dry_run_status === 'failed'
-                        ? '失败'
-                        : '出错'}
-                </Tag>
-              )}
-              {session?.saved_ui_case_id != null && (
-                <span>
-                  已写入{' '}
-                  <Link to={`/projects/${pid}/ui-cases`}>用例 #{session.saved_ui_case_id}</Link>
-                </span>
-              )}
+          {session?.saved_ui_case_id != null ? (
+            <div className="ui-agent-script-foot">
+              <span className="ui-agent-script-foot-meta">
+                已写入{' '}
+                <Link to={`/projects/${pid}/ui-cases`}>用例 #{session.saved_ui_case_id}</Link>
+                {session.saved_ui_suite_id != null ? (
+                  <>
+                    {' · '}
+                    <Link to={`/projects/${pid}/ui-suites`}>
+                      套件 #{session.saved_ui_suite_id}
+                    </Link>
+                  </>
+                ) : null}
+              </span>
             </div>
-            {session?.dry_run_error ? (
-              <Typography.Paragraph
-                type="danger"
-                style={{ fontSize: 12, marginTop: 6, marginBottom: 0 }}
-                ellipsis={{ rows: 2, tooltip: session.dry_run_error }}
-              >
-                {session.dry_run_error}
-              </Typography.Paragraph>
-            ) : null}
-            {session && (
-              <TrialRunResult
-                projectId={pid}
-                sessionId={session.id}
-                trial={trialMeta}
-                status={session.dry_run_status}
-                caseId={selectedCaseId || activeCase?.id}
-              />
-            )}
-          </div>
+          ) : null}
         </aside>
 
         <section
@@ -1883,6 +2689,7 @@ export default function UiScenarioAgent() {
                   activeId={session?.id ?? null}
                   loading={historyLoading}
                   busy={busy}
+                  showStatus={false}
                   onSelect={(id) => void openHistorySession(id)}
                   onNew={resetSession}
                   onDelete={(id) => void deleteHistorySession(id)}

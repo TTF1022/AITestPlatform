@@ -24,6 +24,7 @@ from app.schemas.ui_automation.ui_scenario_agent import (
     UiScenarioAgentSessionOut,
     UiScenarioAgentSessionSummary,
     UiScenarioAgentTrialRepair,
+    UiScenarioAgentTrialRepairApply,
     UiScenarioAgentTrialRun,
 )
 from app.services.api_automation.api_scenario_events import get_event_bus
@@ -36,8 +37,12 @@ from app.services.functional.testcase_run_finalize import (
 from app.services.ui_automation.ui_scenario_agent import (
     apply_user_message,
     confirm_session,
+    apply_session_trial_repair,
+    discard_session_trial_repair_preview,
     enqueue_session_trial_repair,
     enqueue_session_trial_run,
+    preview_session_trial_repair,
+    reopen_session,
     extract_credentials_from_text,
     merge_credentials,
     new_thread_id,
@@ -152,6 +157,7 @@ def _session_out(row: UiScenarioAgentSession) -> UiScenarioAgentSessionOut:
         dry_run_error=row.dry_run_error or "",
         error_message=row.error_message or "",
         saved_ui_case_id=row.saved_ui_case_id,
+        saved_ui_suite_id=row.saved_ui_suite_id,
         run_id=row.run_id,
         case_run_id=case_run_id_of(plan),
         execution_mode=execution_mode_of(plan),
@@ -614,7 +620,31 @@ def confirm(
         script=body.script,
         case_status=body.status,
         user_id=user.id,
+        case_ids=body.case_ids,
+        case_overrides=(
+            [o.model_dump() for o in body.case_overrides] if body.case_overrides else None
+        ),
+        create_suite=body.create_suite,
+        suite_name=body.suite_name,
+        suite_description=body.suite_description,
+        suite_env_id=body.suite_env_id,
+        suite_browsers=body.suite_browsers,
+        suite_stop_on_fail=body.suite_stop_on_fail,
     )
+    db.refresh(row)
+    return _session_out(row)
+
+
+@router.post("/sessions/{session_id}/reopen", response_model=UiScenarioAgentSessionOut)
+def reopen(
+    project_id: int,
+    session_id: int,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("editor")),
+    user: User = Depends(get_current_user),
+) -> UiScenarioAgentSessionOut:
+    row = _require_session(db, project_id, session_id, user_id=user.id)
+    reopen_session(db, row)
     db.refresh(row)
     return _session_out(row)
 
@@ -648,6 +678,14 @@ def trial_run(
     return _session_out(row)
 
 
+def _assert_trial_repair_case_id(row: UiScenarioAgentSession, requested: str) -> None:
+    plan = row.plan_json if isinstance(row.plan_json, dict) else {}
+    trial = plan.get("_trial") if isinstance(plan.get("_trial"), dict) else {}
+    current = str(trial.get("case_id") or "").strip()
+    if requested and requested != current:
+        raise AppError("bad_request", "只能修复最近一次试跑失败的用例", status_code=400)
+
+
 @router.post("/sessions/{session_id}/trial-repair", response_model=UiScenarioAgentSessionOut)
 def trial_repair(
     project_id: int,
@@ -658,19 +696,61 @@ def trial_repair(
     user: User = Depends(get_current_user),
 ) -> UiScenarioAgentSessionOut:
     row = _require_session(db, project_id, session_id, user_id=user.id)
-    plan = row.plan_json if isinstance(row.plan_json, dict) else {}
-    trial = plan.get("_trial") if isinstance(plan.get("_trial"), dict) else {}
-    requested = (body.case_id or "").strip()
-    current = str(trial.get("case_id") or "").strip()
-    if requested and requested != current:
-        raise AppError("bad_request", "只能修复最近一次试跑失败的用例", status_code=400)
+    _assert_trial_repair_case_id(row, (body.case_id or "").strip())
+    enqueue_session_trial_repair(db, row)
+    db.refresh(row)
+    return _session_out(row)
 
-    def _enqueue(sid: int, queue: str) -> str | None:
-        if _trial_runner_override is not None:
-            _trial_runner_override(db, sid)
-            return "inline"
-        return enqueue_ui_scenario_agent_trial(sid, queue=queue)
 
-    enqueue_session_trial_repair(db, row, enqueue=_enqueue)
+@router.post(
+    "/sessions/{session_id}/trial-repair/preview",
+    response_model=UiScenarioAgentSessionOut,
+)
+def trial_repair_preview(
+    project_id: int,
+    session_id: int,
+    body: UiScenarioAgentTrialRepair,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("editor")),
+    user: User = Depends(get_current_user),
+) -> UiScenarioAgentSessionOut:
+    row = _require_session(db, project_id, session_id, user_id=user.id)
+    _assert_trial_repair_case_id(row, (body.case_id or "").strip())
+    preview_session_trial_repair(db, row)
+    db.refresh(row)
+    return _session_out(row)
+
+
+@router.post(
+    "/sessions/{session_id}/trial-repair/apply",
+    response_model=UiScenarioAgentSessionOut,
+)
+def trial_repair_apply(
+    project_id: int,
+    session_id: int,
+    body: UiScenarioAgentTrialRepairApply,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("editor")),
+    user: User = Depends(get_current_user),
+) -> UiScenarioAgentSessionOut:
+    row = _require_session(db, project_id, session_id, user_id=user.id)
+    apply_session_trial_repair(db, row, script=body.script)
+    db.refresh(row)
+    return _session_out(row)
+
+
+@router.post(
+    "/sessions/{session_id}/trial-repair/discard",
+    response_model=UiScenarioAgentSessionOut,
+)
+def trial_repair_discard(
+    project_id: int,
+    session_id: int,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("editor")),
+    user: User = Depends(get_current_user),
+) -> UiScenarioAgentSessionOut:
+    row = _require_session(db, project_id, session_id, user_id=user.id)
+    discard_session_trial_repair_preview(db, row)
     db.refresh(row)
     return _session_out(row)

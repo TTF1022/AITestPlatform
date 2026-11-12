@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.errors import AppError
 from app.models.functional.testcase import TestCase
-from app.models.ui_automation.ui_automation import UiCase, UiEnvironment, UiScenarioAgentSession
+from app.models.ui_automation.ui_automation import UiCase, UiEnvironment, UiScenarioAgentSession, UiSuite
 from app.services.api_automation.api_scenario_events import emit_log, get_event_bus
 from app.services.ai.effective_ai_settings import LlmRuntime, get_llm_runtime, get_midscene_runtime
 from app.services.ai import llm
@@ -40,6 +40,7 @@ from app.services.ui_automation.ui_explore_report import (
     annotate_steps,
     build_explore_report,
     ensure_plan_matrix,
+    test_design_actions,
     warn_if_login_stuck,
 )
 from app.services.ui_automation.ui_node_script import (
@@ -57,6 +58,7 @@ from app.services.ui_automation.ui_env_auth import (
 )
 from app.services.functional.test_data_vars import as_str_dict, case_test_data_text
 from app.services.ui_automation.ui_run_executor import _build_ctx, _load_env
+from app.core.datetime_json import now_beijing, to_beijing_iso
 from app.user_messages import (
     TEST_CASE_NOT_FOUND,
     UI_ENV_BASE_URL_REQUIRED,
@@ -332,6 +334,13 @@ def _normalize_explore_plan(data: dict[str, Any], *, fallback_goal: str) -> dict
     ):
         out["_extracted_username"] = user
         out["_extracted_password"] = pwd
+    test_data = str(data.get("test_data") or "").strip()
+    if test_data:
+        out["test_data"] = test_data[:2000]
+    from app.services.ui_automation.ui_explore_report import apply_sequential_explore_matrix
+
+    if out.get("checklist"):
+        out = apply_sequential_explore_matrix(out)
     return out
 
 
@@ -367,10 +376,58 @@ def _fallback_plan_from_prompt(prompt: str) -> dict[str, Any]:
         "matrix": [],
         "case_scripts": [],
     }
+    if checklist:
+        from app.services.ui_automation.ui_explore_report import apply_sequential_explore_matrix
+
+        out = apply_sequential_explore_matrix(out)
     if scraped.get("username") and scraped.get("password"):
         out["_extracted_username"] = scraped["username"]
         out["_extracted_password"] = scraped["password"]
     return out
+
+
+def _planner_system_prompt() -> str:
+    """Domain-agnostic planner rules; matrix is built server-side from checklist."""
+    return (
+        "你是 Web UI 自动化探索规划助手。根据用户自然语言写出探索目标与检查点。"
+        "只输出 JSON 对象，键："
+        "goal(string 一次探索要覆盖的业务目标), "
+        "start_path(string, 以/开头的相对路径), "
+        "checklist(array of string 探索时要覆盖的功能点，按顺序), "
+        "case_name(string 建议场景名), "
+        "username(string 可选，用户明文给出的登录账号), "
+        "password(string 可选，用户明文给出的登录密码)。"
+        "不要输出 matrix；服务端会按 checklist 顺序生成探索用例矩阵，探索后编译脚本。"
+        "checklist 规则：每条仅一个可独立 done 的业务结果；"
+        "禁止在同一条中用「并/然后/→/以及」串联多个业务动作。"
+        "若用户需求含多种业务操作（如增删改查），须拆成多条 checklist，顺序与用户流程一致，"
+        "每条名称用用户描述中的业务对象与动词，不要臆造未出现的模块名。"
+        "不要写成单步 UI 操作（填某字段、点某按钮、点确定）。"
+        "禁止把「弹窗能否打开/关闭」单独写成 checklist 项。"
+        "可选 test_data(string)：探索 fill 用的样例数据；优先 JSON 对象字符串，"
+        "键名与用户需求中的实体/字段语义一致（英文 snake_case），或「键: 值」分行文案。"
+        "若用户在需求中写了账号与密码，填入 username/password；未给出则两键省略或空字符串。"
+        "禁止一次输出多个 JSON 或数组；只输出一个 JSON 对象。"
+        "字符串内的双引号必须转义为 \\\"。不要输出 Markdown。"
+    )
+
+
+def _planner_user_prompt(*, base_url: str, prompt: str) -> str:
+    text = prompt or "(无描述，打开首页并做基本冒烟)"
+    actions = test_design_actions(prompt=text, goal=text, checklist=[])
+    lines = [
+        f"被测 base_url: {base_url}",
+        f"用户需求:\n{text}",
+    ]
+    if actions:
+        lines.append(
+            "规划提示：从需求中识别到业务操作类型 "
+            + "、".join(actions)
+            + "。请为每种需要的操作各写至少一条 checklist（可验收的业务结果），"
+            "顺序与用户在需求中描述的流程一致；示例结构仅为「动词+对象+结果」，"
+            "须使用需求里出现的业务名词，勿套用其它产品示例。"
+        )
+    return "\n".join(lines) + "\n"
 
 
 def build_plan_from_prompt(
@@ -380,27 +437,10 @@ def build_plan_from_prompt(
     llm_cfg: LlmRuntime,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Plan for explore-first: goal + checklist only; matrix filled after explore."""
-    system = (
-        "你是 Web UI 自动化探索规划助手。根据用户自然语言写出探索目标与检查点。"
-        "只输出 JSON 对象，键："
-        "goal(string 一次探索要覆盖的业务目标), "
-        "start_path(string, 以/开头的相对路径), "
-        "checklist(array of string 探索时要覆盖的功能点，按顺序), "
-        "case_name(string 建议场景名), "
-        "username(string 可选，用户明文给出的登录账号), "
-        "password(string 可选，用户明文给出的登录密码)。"
-        "不要输出 matrix；用例脚本在探索完成后再按测试设计生成。"
-        "checklist 写业务场景级检查点（登录、各业务模块），便于一次探索走完；"
-        "不要写成单步操作（填账号、点登录、点确定）。"
-        "若用户在需求中写了账号与密码，填入 username/password；未给出则两键省略或空字符串。"
-        "禁止一次输出多个 JSON 或数组；只输出一个 JSON 对象。"
-        "字符串内的双引号必须转义为 \\\"。不要输出 Markdown。"
-    )
-    user = f"被测 base_url: {base_url}\n用户需求:\n{prompt or '(无描述，打开首页并做基本冒烟)'}\n"
+    """Plan: goal + checklist; server applies sequential matrix before explore."""
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
+        {"role": "system", "content": _planner_system_prompt()},
+        {"role": "user", "content": _planner_user_prompt(base_url=base_url, prompt=prompt)},
     ]
     raw = llm.chat_complete(
         messages, model=model, db=None, cfg=llm_cfg, json_mode=True, scene="UI 场景规划"
@@ -419,7 +459,7 @@ def build_plan_from_prompt(
                 "role": "user",
                 "content": (
                     f"上一份输出不是合法 JSON（{ex1}）。请只重新输出一个合法 JSON 对象，"
-                    "键 goal/start_path/checklist/case_name，可选 username/password；不要 Markdown。"
+                    "键 goal/start_path/checklist/case_name，可选 username/password/test_data；不要 Markdown。"
                 ),
             }
         )
@@ -929,24 +969,26 @@ def _complete_explore(
         )
     else:
         generated_n = len([c for c in case_scripts if isinstance(c, dict)])
-        passed_n = len(
+        ready_n = len(
             [
                 c
                 for c in case_scripts
-                if isinstance(c, dict) and c.get("verify_status") == "passed"
+                if isinstance(c, dict)
+                and c.get("ready")
+                and str(c.get("code") or "").strip()
             ]
         )
-        repaired_n = len(
-            [
-                c
-                for c in case_scripts
-                if isinstance(c, dict) and int(c.get("attempts") or 0) > 1
-            ]
+        from app.config import settings
+
+        guard_note = (
+            "（LLM 直出，未做自动校验，请试跑确认）"
+            if str(settings.ui_codegen_guard or "off").strip().lower() != "strict"
+            else "（已通过自动校验）"
         )
         assistant = (
             "已生成探索报告与 Node 脚本（稳定步用 Playwright，动态步用 Midscene）。"
-            f"subagent 共生成 {generated_n} 条，自动试跑通过 {passed_n} 条，修复 {repaired_n} 条。"
-            "左侧可查看用例动作与脚本；确认后才会写入 UI 用例。"
+            f"共 {generated_n} 条用例，LLM 脚本 {ready_n} 条{guard_note}。"
+            "左侧可查看用例动作与脚本，可先试跑再确认写入 UI 用例。"
         )
     if stuck:
         assistant = f"{assistant}\n\n{stuck}"
@@ -1135,13 +1177,21 @@ def execute_session_explore(
         )
         # Selected cases / free-text expansion always multi-script path (not single E2E layout).
         plan["_single_case"] = False
-        # Keep explicit empty matrix for explore-first; only normalize when rows exist
+        if not plan.get("matrix") and plan.get("checklist"):
+            from app.services.ui_automation.ui_explore_report import apply_sequential_explore_matrix
+
+            plan = apply_sequential_explore_matrix(plan)
         if isinstance(plan.get("matrix"), list) and plan["matrix"]:
-            plan = ensure_plan_matrix(plan)
+            plan = ensure_plan_matrix(plan, synthesize_if_empty=False)
         else:
             plan = dict(plan)
             plan.setdefault("matrix", [])
             plan.setdefault("case_scripts", [])
+        if plan.get("_sequential_matrix") and isinstance(plan.get("matrix"), list):
+            n = len(plan["matrix"])
+            if n > 1:
+                max_steps = min(50, max(max_steps, 8 + 6 * n))
+                plan["_max_steps"] = max_steps
         session.plan_json = plan
         _emit_commit(db, session, node="plan", message=f"目标：{plan.get('goal') or title}")
         exec_mode = execution_mode_of(plan)
@@ -1568,6 +1618,23 @@ def _manual_case_id_for_script(
         return fallback
 
 
+def _default_suite_name(
+    plan: dict[str, Any],
+    *,
+    session_id: int,
+    override: str | None,
+) -> str:
+    if override and str(override).strip():
+        return str(override).strip()[:512]
+    case_name = str(plan.get("case_name") or "").strip()
+    if case_name:
+        return case_name[:512]
+    goal = str(plan.get("goal") or "").strip()
+    if goal:
+        return goal[:512]
+    return f"UI Agent 会话 #{session_id}"
+
+
 def confirm_session(
     db: Session,
     session: UiScenarioAgentSession,
@@ -1577,6 +1644,14 @@ def confirm_session(
     script: str | None = None,
     case_status: str = "ready",
     user_id: int | None = None,
+    case_ids: list[str] | None = None,
+    case_overrides: list[dict[str, Any]] | None = None,
+    create_suite: bool = True,
+    suite_name: str | None = None,
+    suite_description: str | None = None,
+    suite_env_id: int | None = None,
+    suite_browsers: list[str] | None = None,
+    suite_stop_on_fail: bool | None = None,
 ) -> UiScenarioAgentSession:
     plan = session.plan_json if isinstance(session.plan_json, dict) else {}
     if execution_mode_of(plan) == "agent_once":
@@ -1591,45 +1666,69 @@ def confirm_session(
             "修复探索请在失败记录中确认建议，不会单独写入新用例",
             status_code=400,
         )
-    if session.status != "awaiting_confirm":
+    if session.status not in ("awaiting_confirm", "error"):
         raise AppError("bad_request", f"会话状态不可确认: {session.status}", status_code=400)
 
     if action == "cancel":
-        session.status = "cancelled"
-        _append_message(session, "assistant", "已取消本次会话，未写入 UI 用例。可点「新会话」重新开始。")
-        get_event_bus().append(session.thread_id, {"type": "done", "status": "cancelled"})
-        db.commit()
-        db.refresh(session)
-        return session
+        raise AppError(
+            "bad_request",
+            "不支持取消会话，请保留草稿或直接导入 UI 用例",
+            status_code=400,
+        )
 
     plan = session.plan_json if isinstance(session.plan_json, dict) else {}
     case_scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
+    override_map: dict[str, str] = {}
+    for item in case_overrides or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        code = str(item.get("code") or "").strip()
+        if cid and code:
+            override_map[cid] = code
+
+    merged_rows: list[dict[str, Any]] = []
+    for raw in case_scripts:
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
+        cid = str(row.get("id") or "").strip()
+        if cid in override_map:
+            row["code"] = override_map[cid]
+        merged_rows.append(row)
+
     ready_cases = [
         c
-        for c in case_scripts
-        if isinstance(c, dict) and c.get("ready") and is_runnable_ui_script(str(c.get("code") or ""))
+        for c in merged_rows
+        if is_runnable_ui_script(str(c.get("code") or ""))
     ]
+    if case_ids is not None:
+        want = {str(x).strip() for x in case_ids if str(x).strip()}
+        ready_cases = [c for c in ready_cases if str(c.get("id") or "").strip() in want]
 
     chosen = (script or "").strip() or (session.playwright_code or "").strip()
     if not ready_cases:
-        if not chosen:
-            legacy = list(session.result_steps_json) if isinstance(session.result_steps_json, list) else []
-            chosen = steps_to_script(legacy).strip()
-        if not is_runnable_ui_script(chosen):
+        if not merged_rows:
+            if not chosen:
+                legacy = list(session.result_steps_json) if isinstance(session.result_steps_json, list) else []
+                chosen = steps_to_script(legacy).strip()
+            if not is_runnable_ui_script(chosen):
+                raise AppError("bad_request", "没有可写入的脚本", status_code=400)
+            ready_cases = [
+                {
+                    "id": "TC-001",
+                    "name": (
+                        (name or "").strip()
+                        or (str(plan.get("case_name") or "").strip() if plan else "")
+                        or (str(plan.get("goal") or "").strip() if plan else "")
+                        or f"UI Agent #{session.id}"
+                    ),
+                    "code": chosen,
+                    "ready": True,
+                }
+            ]
+        else:
             raise AppError("bad_request", "没有可写入的脚本", status_code=400)
-        ready_cases = [
-            {
-                "id": "TC-001",
-                "name": (
-                    (name or "").strip()
-                    or (str(plan.get("case_name") or "").strip() if plan else "")
-                    or (str(plan.get("goal") or "").strip() if plan else "")
-                    or f"UI Agent #{session.id}"
-                ),
-                "code": chosen,
-                "ready": True,
-            }
-        ]
     session.playwright_code = str(ready_cases[0].get("code") or chosen)
 
     def _normalize_case_steps(raw: list[Any] | None) -> list[dict[str, Any]] | None:
@@ -1686,25 +1785,89 @@ def confirm_session(
         saved_ids.append(int(case.id))
     if not saved_ids:
         raise AppError("bad_request", "没有可写入的脚本", status_code=400)
+
+    saved_suite_id: int | None = None
+    if create_suite and saved_ids:
+        desc_override = (suite_description or "").strip()
+        suite_desc = (
+            desc_override
+            if desc_override
+            else f"由 UI 自动化 Agent 会话 #{session.id} 生成"
+        )
+        suite_env = suite_env_id if suite_env_id is not None else session.env_id
+        suite_stop = True if suite_stop_on_fail is None else bool(suite_stop_on_fail)
+        suite_browser_list = list(suite_browsers) if suite_browsers else []
+        suite_row = UiSuite(
+            project_id=session.project_id,
+            name=_default_suite_name(plan, session_id=int(session.id), override=suite_name),
+            description=suite_desc[:65535],
+            case_ids_json=list(saved_ids),
+            stop_on_fail=suite_stop,
+            env_id=suite_env,
+            browsers_json=suite_browser_list,
+            creator_id=user_id or session.user_id,
+        )
+        db.add(suite_row)
+        db.flush()
+        saved_suite_id = int(suite_row.id)
+        session.saved_ui_suite_id = saved_suite_id
+
     db.commit()
 
     session.saved_ui_case_id = saved_ids[0]
+    plan_patch: dict[str, Any] = {"saved_ui_case_ids": saved_ids}
+    if saved_suite_id is not None:
+        plan_patch["saved_ui_suite_id"] = saved_suite_id
     if isinstance(session.plan_json, dict):
-        session.plan_json = {**session.plan_json, "saved_ui_case_ids": saved_ids}
+        session.plan_json = {**session.plan_json, **plan_patch}
+    elif saved_suite_id is not None or saved_ids:
+        session.plan_json = plan_patch
     session.status = "confirmed"
     ids_text = "、".join(f"#{i}" for i in saved_ids)
-    _append_message(session, "assistant", f"已确认并写入 {len(saved_ids)} 条 UI 用例：{ids_text}。")
-    get_event_bus().append(
-        session.thread_id,
-        {
-            "type": "done",
-            "status": "confirmed",
-            "saved_ui_case_id": saved_ids[0],
-            "saved_ui_case_ids": saved_ids,
-        },
-    )
+    msg = f"已确认并写入 {len(saved_ids)} 条 UI 用例：{ids_text}。"
+    if saved_suite_id is not None:
+        msg += f" 已创建 UI 套件 #{saved_suite_id}。"
+    _append_message(session, "assistant", msg)
+    done_event: dict[str, Any] = {
+        "type": "done",
+        "status": "confirmed",
+        "saved_ui_case_id": saved_ids[0],
+        "saved_ui_case_ids": saved_ids,
+    }
+    if saved_suite_id is not None:
+        done_event["saved_ui_suite_id"] = saved_suite_id
+    get_event_bus().append(session.thread_id, done_event)
     db.commit()
 
+    db.refresh(session)
+    return session
+
+
+def session_has_script_draft(session: UiScenarioAgentSession) -> bool:
+    plan = session.plan_json if isinstance(session.plan_json, dict) else {}
+    case_scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
+    for c in case_scripts:
+        if isinstance(c, dict) and str(c.get("code") or "").strip():
+            return True
+    return bool((session.playwright_code or "").strip())
+
+
+_REOPEN_DRAFT_STATUSES = frozenset({"cancelled", "confirmed", "done", "error"})
+
+
+def reopen_session(db: Session, session: UiScenarioAgentSession) -> UiScenarioAgentSession:
+    """Restore archived sessions to awaiting_confirm when scripts still exist."""
+    if session.status not in _REOPEN_DRAFT_STATUSES:
+        raise AppError("bad_request", f"当前状态不可恢复草稿: {session.status}", status_code=400)
+    if not session_has_script_draft(session):
+        raise AppError("bad_request", "没有可恢复的脚本草稿", status_code=400)
+    session.status = "awaiting_confirm"
+    _append_message(session, "assistant", "已恢复为草稿，可试跑或导入 UI 用例。")
+    get_event_bus().append(
+        session.thread_id,
+        {"type": "interrupted", "message": "等待确认写入 UI 用例"},
+    )
+    db.commit()
     db.refresh(session)
     return session
 
@@ -1814,7 +1977,7 @@ def enqueue_session_trial_run(
     enqueue: Callable[[int, str], str | None] | None = None,
 ) -> UiScenarioAgentSession:
     """Mark session dry_run running and enqueue Celery trial task."""
-    if session.status not in ("awaiting_confirm", "confirmed", "done"):
+    if session.status not in ("awaiting_confirm", "confirmed", "done", "error"):
         raise AppError(
             "bad_request",
             f"当前状态不可试跑: {session.status}",
@@ -1825,6 +1988,11 @@ def enqueue_session_trial_run(
 
     cid, code, meta = _resolve_trial_script(session, case_id=case_id, script=script)
     plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else {}
+    prev_trial = plan.get("_trial") if isinstance(plan.get("_trial"), dict) else {}
+    prev_cid = str(prev_trial.get("case_id") or "").strip()
+    repair_attempts = (
+        int(prev_trial.get("repair_attempts") or 0) if prev_cid and prev_cid == cid else 0
+    )
     is_login = bool(meta.get("is_login"))
     needs_auth = bool(meta.get("needs_auth"))
     plan["_trial"] = {
@@ -1835,9 +2003,10 @@ def enqueue_session_trial_run(
         "is_login": is_login,
         "needs_auth": needs_auth,
         "failure": None,
-        "repair_attempts": 0,
+        "repair_attempts": repair_attempts,
         "repair_status": None,
         "repair_requested": False,
+        "repair_preview": None,
         "step_results": [],
     }
     session.plan_json = plan
@@ -1878,13 +2047,24 @@ def enqueue_session_trial_run(
     return session
 
 
-def enqueue_session_trial_repair(
-    db: Session,
-    session: UiScenarioAgentSession,
-    *,
-    enqueue: Callable[[int, str], str | None] | None = None,
-) -> UiScenarioAgentSession:
-    """Request one user-confirmed AI repair followed by a rerun."""
+def _trial_repair_case_meta(plan: dict[str, Any], cid: str, trial: dict[str, Any], script: str) -> dict[str, Any]:
+    scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
+    for item in scripts:
+        if isinstance(item, dict) and str(item.get("id") or "") == cid:
+            meta = dict(item)
+            meta["is_login"] = _trial_case_is_login(meta)
+            meta["needs_auth"] = _trial_case_needs_auth(meta, plan)
+            return meta
+    return {
+        "id": cid,
+        "name": str(trial.get("case_name") or cid),
+        "code": script,
+        "is_login": bool(trial.get("is_login")),
+        "needs_auth": bool(trial.get("needs_auth")),
+    }
+
+
+def _assert_trial_repair_eligible(session: UiScenarioAgentSession) -> tuple[dict[str, Any], dict[str, Any], str]:
     if session.dry_run_status not in ("failed", "error"):
         raise AppError("bad_request", "只有试跑失败后才能触发 AI 修复", status_code=400)
     plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else {}
@@ -1898,38 +2078,145 @@ def enqueue_session_trial_repair(
             f"AI 修复已达到 {TRIAL_REPAIR_MAX} 轮上限",
             status_code=400,
         )
-    if not is_runnable_ui_script(str(trial.get("script") or "")):
+    script = str(trial.get("script") or "").strip()
+    if not is_runnable_ui_script(script):
         raise AppError("bad_request", "当前没有可修复的试跑脚本", status_code=400)
-    trial["repair_requested"] = True
-    trial["repair_status"] = "running"
-    trial["step_results"] = []
+    return plan, trial, script
+
+
+def _commit_trial_case_script(session: UiScenarioAgentSession, cid: str, repaired: str) -> dict[str, Any]:
+    plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else {}
+    scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
+    updated: list[Any] = []
+    matched = False
+    for item in scripts:
+        if isinstance(item, dict) and str(item.get("id") or "") == cid:
+            updated.append({**item, "code": repaired})
+            matched = True
+        else:
+            updated.append(item)
+    if matched:
+        plan["case_scripts"] = updated
+    session.playwright_code = repaired
+    session.plan_json = plan
+    return plan
+
+
+def preview_session_trial_repair(db: Session, session: UiScenarioAgentSession) -> UiScenarioAgentSession:
+    """Sync LLM repair; store diff preview on plan._trial (does not write case_scripts)."""
+    from app.services.ui_automation.ui_codegen_agents import repair_trial_script
+
+    plan, trial, script = _assert_trial_repair_eligible(session)
+    cid = str(trial.get("case_id") or "").strip() or "script"
+    failure = trial.get("failure") if isinstance(trial.get("failure"), dict) else {}
+    case_meta = _trial_repair_case_meta(plan, cid, trial, script)
+    creds = merge_credentials(
+        session.credentials_json if isinstance(session.credentials_json, dict) else None
+    )
+    repaired, repair_issues = repair_trial_script(
+        script=script,
+        row=case_meta,
+        failure=failure,
+        llm=get_llm_runtime(db),
+        credentials=list(creds.values()),
+    )
+    attempts = int(trial.get("repair_attempts") or 0)
+    trial["repair_preview"] = {
+        "before": script,
+        "after": repaired,
+        "issues": list(repair_issues),
+        "status": "pending",
+        "created_at": to_beijing_iso(now_beijing()),
+    }
+    trial["repair_status"] = "preview"
     plan["_trial"] = trial
     session.plan_json = plan
-    session.dry_run_status = "running"
-    session.dry_run_error = ""
-    _emit(session, node="trial", message=f"开始第 {attempts + 1} 轮 AI 修复并重跑…")
+    _emit(
+        session,
+        node="trial",
+        message=f"已生成第 {attempts + 1} 轮 AI 修复预览，请确认 diff 后应用"
+        + ("（修复建议可能不完整）" if repair_issues else ""),
+    )
     event = {
-        "type": "trial_repair_start",
-        "case_id": str(trial.get("case_id") or ""),
+        "type": "trial_repair_preview",
+        "case_id": cid,
+        "attempt": attempts + 1,
+        "has_issues": bool(repair_issues),
+    }
+    _persist_event(session, event)
+    get_event_bus().append(session.thread_id, event)
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+def apply_session_trial_repair(
+    db: Session,
+    session: UiScenarioAgentSession,
+    *,
+    script: str,
+) -> UiScenarioAgentSession:
+    """Apply user-confirmed script; increment repair_attempts; clear preview."""
+    plan, trial, _ = _assert_trial_repair_eligible(session)
+    cid = str(trial.get("case_id") or "").strip() or "script"
+    cleaned = str(script or "").strip()
+    if not is_runnable_ui_script(cleaned):
+        raise AppError("bad_request", "脚本缺少可执行的 run 函数", status_code=400)
+    attempts = int(trial.get("repair_attempts") or 0)
+    _commit_trial_case_script(session, cid, cleaned)
+    plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else plan
+    trial = dict(plan.get("_trial")) if isinstance(plan.get("_trial"), dict) else trial
+    trial["script"] = cleaned
+    trial["repair_attempts"] = attempts + 1
+    trial["repair_preview"] = None
+    trial["repair_status"] = "applied"
+    trial["repair_requested"] = False
+    plan["_trial"] = trial
+    session.plan_json = plan
+    _emit(session, node="trial", message=f"已应用第 {attempts + 1} 轮 AI 修复脚本到用例 {cid}")
+    event = {
+        "type": "trial_repair_applied",
+        "case_id": cid,
         "attempt": attempts + 1,
     }
     _persist_event(session, event)
     get_event_bus().append(session.thread_id, event)
     db.commit()
-
-    env = resolve_env(db, session.project_id, session.env_id)
-    queue = env.queue_name or "ui"
-    if enqueue is not None:
-        task_id = enqueue(session.id, queue)
-    else:
-        from app.tasks.ui_automation.run_ui_scenario_agent import enqueue_ui_scenario_agent_trial
-
-        task_id = enqueue_ui_scenario_agent_trial(session.id, queue=queue)
-    if task_id:
-        session.celery_task_id = task_id
-        db.commit()
     db.refresh(session)
     return session
+
+
+def discard_session_trial_repair_preview(db: Session, session: UiScenarioAgentSession) -> UiScenarioAgentSession:
+    plan = dict(session.plan_json) if isinstance(session.plan_json, dict) else {}
+    trial = dict(plan.get("_trial")) if isinstance(plan.get("_trial"), dict) else {}
+    if not isinstance(trial.get("repair_preview"), dict):
+        raise AppError("bad_request", "当前没有可丢弃的修复预览", status_code=400)
+    cid = str(trial.get("case_id") or "")
+    trial["repair_preview"] = None
+    trial["repair_status"] = None
+    plan["_trial"] = trial
+    session.plan_json = plan
+    _emit(session, node="trial", message="已放弃 AI 修复预览")
+    event = {"type": "trial_repair_discarded", "case_id": cid}
+    _persist_event(session, event)
+    get_event_bus().append(session.thread_id, event)
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+def enqueue_session_trial_repair(
+    db: Session,
+    session: UiScenarioAgentSession,
+    *,
+    enqueue: Callable[[int, str], str | None] | None = None,
+) -> UiScenarioAgentSession:
+    """Deprecated: one-shot repair+rerun. Prefer preview → apply → trial-run."""
+    raise AppError(
+        "bad_request",
+        "请使用 trial-repair/preview 与 apply 确认修复后再试跑",
+        status_code=400,
+    )
 
 
 def _trial_failure_context(row: dict[str, Any] | None, error: str = "") -> dict[str, Any]:
@@ -2056,8 +2343,6 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
         }
         _persist_event(session, done_ev)
         get_event_bus().append(session.thread_id, done_ev)
-        if assistant:
-            _append_message(session, "assistant", assistant)
         db.commit()
 
     def _failed_steps(step_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2075,82 +2360,6 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
             if str(row.get("status") or "").strip().lower() != "passed":
                 bad.append(row)
         return bad
-
-    def _set_repair_candidate(repaired: str) -> None:
-        nonlocal code, trial, plan
-        code = repaired
-        trial = {**trial, "script": repaired}
-        plan["_trial"] = trial
-        session.plan_json = plan
-        db.commit()
-
-    def _commit_repaired_script(repaired: str) -> None:
-        nonlocal plan
-        scripts = plan.get("case_scripts") if isinstance(plan.get("case_scripts"), list) else []
-        updated: list[Any] = []
-        matched = False
-        for item in scripts:
-            if isinstance(item, dict) and str(item.get("id") or "") == cid:
-                updated.append({**item, "code": repaired})
-                matched = True
-            else:
-                updated.append(item)
-        if matched:
-            plan["case_scripts"] = updated
-        session.playwright_code = repaired
-        session.plan_json = plan
-        db.commit()
-
-    from app.services.ui_automation.ui_codegen_agents import (
-        repair_trial_script,
-        script_semantic_issues,
-    )
-
-    if trial.get("repair_requested"):
-        attempts = int(trial.get("repair_attempts") or 0) + 1
-        trial["repair_attempts"] = attempts
-        trial["repair_status"] = "running"
-        failure = trial.get("failure") if isinstance(trial.get("failure"), dict) else {}
-        creds = merge_credentials(
-            session.credentials_json if isinstance(session.credentials_json, dict) else None
-        )
-        repaired, repair_issues = repair_trial_script(
-            script=code,
-            row=case_meta,
-            failure=failure,
-            llm=get_llm_runtime(db),
-            credentials=list(creds.values()),
-        )
-        if repair_issues:
-            error = "AI 修复未通过校验：" + "；".join(repair_issues)
-            _finish_trial(
-                status="failed",
-                error=error,
-                level="error",
-                assistant=f"第 {attempts} 轮 AI 修复失败：{error}",
-                failure=_trial_failure_context(failure, error),
-            )
-            return
-        _set_repair_candidate(repaired)
-        _emit_commit(
-            db,
-            session,
-            node="trial",
-            message=f"第 {attempts} 轮 AI 修复完成，开始重新试跑…",
-        )
-
-    semantic_issues = script_semantic_issues(code, case_meta)
-    if semantic_issues:
-        error = "脚本语义校验未通过：" + "；".join(semantic_issues)
-        failure = _trial_failure_context(None, error)
-        _finish_trial(
-            status="failed",
-            error=error,
-            level="error",
-            assistant=f"试跑 {cid} 未通过：{error}",
-            failure=failure,
-        )
-        return
 
     try:
         env = resolve_env(db, session.project_id, session.env_id)
@@ -2344,26 +2553,16 @@ def execute_session_trial_run(db: Session, session_id: int) -> None:
                 error=err,
                 steps=len(step_rows),
                 level="error",
-                assistant=(
-                    f"AI 修复后试跑 {cid} 仍未通过：{err}"
-                    if trial.get("repair_requested")
-                    else f"试跑 {cid} 未通过：{err}"
-                ),
+                assistant=f"试跑 {cid} 未通过：{err}",
                 failure=_trial_failure_context(last, err),
             )
         else:
             if is_login and auth_path.is_file():
                 plan["_trial_auth"] = {"path": str(auth_path), "from_case": cid}
-            if trial.get("repair_requested"):
-                _commit_repaired_script(code)
             _finish_trial(
                 status="passed",
                 steps=len(step_rows),
-                assistant=(
-                    f"AI 修复后试跑 {cid} 通过，已回写修复脚本。"
-                    if trial.get("repair_requested")
-                    else f"试跑 {cid} 通过。"
-                ),
+                assistant=f"试跑 {cid} 通过。",
             )
     except AppError as ex:
         _finish_trial(

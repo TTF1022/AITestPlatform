@@ -1,4 +1,4 @@
-import { Button, Image } from 'antd'
+import { Button, Image, Modal } from 'antd'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { useState, type MouseEvent } from 'react'
 import { apiFetch } from '../api/client'
@@ -113,7 +113,8 @@ export function ExploreShotPreviewButton({
   storageKeys: string[]
 }) {
   const keys = [...new Set(storageKeys.filter(Boolean))]
-  const [open, setOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [previewOpen, setPreviewOpen] = useState(false)
   const [current, setCurrent] = useState(0)
   const queries = useQueries({
     queries: keys.map((storageKey) => ({
@@ -122,16 +123,25 @@ export function ExploreShotPreviewButton({
       enabled: Boolean(storageKey),
     })),
   })
-  const urls = queries.flatMap((query) => (query.data ? [query.data] : []))
-  const loading = urls.length === 0 && queries.some((query) => query.isPending)
+  const loadedUrls = queries.map((query) => query.data).filter((url): url is string => Boolean(url))
+  const loading = loadedUrls.length === 0 && queries.some((query) => query.isPending)
 
   if (!keys.length) return null
 
-  function openPreview(event: MouseEvent<HTMLElement>) {
+  function openModal(event: MouseEvent<HTMLElement>) {
     event.stopPropagation()
-    if (!urls.length) return
-    setCurrent(0)
-    setOpen(true)
+    if (!loadedUrls.length && !loading) return
+    setModalOpen(true)
+  }
+
+  function openPreviewAtKeyIndex(keyIndex: number, event: MouseEvent<HTMLElement>) {
+    event.stopPropagation()
+    const url = queries[keyIndex]?.data
+    if (!url) return
+    const previewIndex = loadedUrls.indexOf(url)
+    if (previewIndex < 0) return
+    setCurrent(previewIndex)
+    setPreviewOpen(true)
   }
 
   return (
@@ -140,18 +150,52 @@ export function ExploreShotPreviewButton({
         type="link"
         size="small"
         loading={loading}
-        disabled={!loading && !urls.length}
-        onClick={openPreview}
+        disabled={!loading && !loadedUrls.length}
+        onClick={openModal}
       >
         查看截图 ({keys.length})
       </Button>
+      <Modal
+        title={`执行截图（${keys.length}）`}
+        open={modalOpen}
+        onCancel={() => setModalOpen(false)}
+        footer={null}
+        width={720}
+        destroyOnHidden
+      >
+        <div className="explore-shot-modal-grid">
+          {keys.map((key, i) => {
+            const query = queries[i]
+            const url = query?.data
+            const itemLoading = query?.isPending
+            const failed = query?.isError
+            return (
+              <button
+                key={key}
+                type="button"
+                className="explore-shot-modal-item"
+                disabled={!url}
+                onClick={(e) => openPreviewAtKeyIndex(i, e)}
+              >
+                {itemLoading ? (
+                  <span className="explore-shot-loading">加载截图…</span>
+                ) : url ? (
+                  <Image src={url} alt={`explore step ${i + 1}`} preview={false} />
+                ) : (
+                  <span className="explore-shot-loading">{failed ? '加载失败' : '暂无截图'}</span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      </Modal>
       <Image.PreviewGroup
-        items={urls}
+        items={loadedUrls}
         preview={{
-          open,
+          open: previewOpen,
           current,
           onChange: setCurrent,
-          onOpenChange: setOpen,
+          onOpenChange: setPreviewOpen,
         }}
       />
     </span>

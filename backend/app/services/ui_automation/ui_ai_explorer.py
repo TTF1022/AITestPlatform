@@ -16,6 +16,7 @@ from app.services.ai import llm
 from app.services.ai.effective_ai_settings import LlmRuntime, get_llm_runtime
 from app.services.ui_automation.ui_lexicon import CAPTCHA as _CAPTCHA_HINT
 from app.services.ui_automation.ui_run_executor import _build_ctx, _load_env
+from app.services.ui_automation.ui_page_knowledge import summarize_page_knowledge_for_decide
 from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_EXPLORE_POLICY
 from app.services.ui_automation.ui_url_guard import UnsafeUiUrlError, assert_same_host, join_base_and_path
 from app.user_messages import TEST_CASE_NOT_FOUND, UI_ENV_BASE_URL_REQUIRED, UI_ENV_NOT_FOUND
@@ -242,23 +243,28 @@ def decide_next_action(
             "fill 的 value 必须从 goal / test_data / active_case / matrix 步骤文案取字面值；"
             "禁止输出未定义的 {{…}} 或空 value。"
         )
+    pk_raw = plan.get("page_knowledge") if isinstance(plan.get("page_knowledge"), dict) else None
+    page_knowledge = summarize_page_knowledge_for_decide(pk_raw) if pk_raw else None
+    recon_warnings = plan.get("_recon_warnings") if isinstance(plan.get("_recon_warnings"), list) else []
     messages = [
         {
             "role": "system",
             "content": (
                 "你是 Playwright UI 探索代理。根据 accessibility 快照与用户目标决定下一步。"
+                "若提供 page_knowledge：优先用其中已知 link/button 进入业务模块，勿盲目乱点。"
                 "每次只输出一个 JSON 对象（禁止一次输出多个 JSON 或数组），字段："
                 "action 取值 goto|click|fill|select_option|press|assert_visible|assert_text|assert_url|wait_for|done；"
-                "selector(string)：优先 snapshot 中的 ref（如 e12 / ref=e12）；"
-                "其次 role=textbox[name=可见名]、role=button[name=可见名]、label=可见名、"
-                "placeholder=可见占位符、testid=x；输入框不要用 text=；"
+                "selector(string)：优先 snapshot 中的 ref（如 e12）或弹窗 DOM 提示的 #id（如 #name）；"
+                "不要把 role=name 合成一串写在 selector 里；填 role/name/placeholder 独立字段。"
+                "Ant Design 必填标签「名称」在页上常为「* 名称」，fill 时 name 用带星号文案或 selector=#id。"
+                "弹窗已开时禁止用 wait_for 代替 fill；禁止再点背景「打开弹窗」按钮。"
                 "value(string, fill/goto/press/assert 用)；"
                 "assert(string, wait_for 状态或 assert_text)；"
-                "reason(string)；可选 placeholder/role/name（必须来自当前 snapshot 可见文案）；"
+                "reason(string)；可选 placeholder/role/name（必须来自 snapshot 或弹窗 DOM 候选）；"
                 "可选 case_id(string)：当前正在探索的矩阵用例 id。"
                 "有 dialog/弹窗时：必须只操作弹窗内控件（fill 字段或点弹窗内确认/创建）；"
                 "禁止再 click 被遮罩挡住的背景「打开弹窗」按钮（会 Timeout / intercepts pointer events）。"
-                "优先 ref，其次 data-testid、role+name、label、placeholder。"
+                "优先 ref 或 #id，其次在 JSON 中写 role+name，勿用 label=/placeholder= 作为 selector 引擎名。"
                 "问题态→React：若 snapshot 出现校验/错误/操作无效（如必填、不能为空、失败、错误提示；"
                 "不含输入框自身 placeholder「请输入…」），或提交后弹窗未关且字段仍空，"
                 "下一步必须纠偏推进 goal（fill 空必填、换控件、关错态等），"
@@ -274,8 +280,18 @@ def decide_next_action(
                 "assert_* 仅用于成功态；禁止对校验/错误提示反复 assert。"
                 f"{MIDSCENE_EXPLORE_POLICY}"
                 "若提供了 active_case：action=done 仅表示当前用例完成，remaining_cases 非空时系统会切下一用例。"
-                "若无 matrix / 无 active_case（先探索模式）：按 goal 与 checklist 尽量覆盖相关功能后再 action=done；"
+                "active_case.business_action=query 时：禁止 click 新建/创建/添加/新建需求等变更类按钮，"
+                "只能在列表/详情做检索、筛选、assert 可见性。"
+                "business_action=edit 须先进入或选中目标记录再编辑；delete 须先定位目标行再点删除。"
+                "若无 matrix / 无 active_case（先探索模式）：严格按 checklist 顺序推进，"
+                "当前项未完成前禁止 action=done；reason 中可注明对应 checklist 条目。"
                 "不要过早结束，checklist 未覆盖完时继续操作。"
+                "弹窗已由「打开/新建」类按钮打开后：禁止再 click 同一打开按钮；"
+                "下一步只能是弹窗内 fill + 确认/创建。"
+                "目标含「新建项目」时：禁止未尝试创建流程就进入他人已有项目，"
+                "除非 nudge 明确允许降级。"
+                "目标含查询/编辑/删除：在新增成功后须在业务列表/详情中找到对应入口并操作，"
+                "不要在项目管理页对弹窗空转。"
                 "goto 的 value 必须是相对路径以 / 开头。"
                 f"{var_rule}"
             ),
@@ -294,6 +310,8 @@ def decide_next_action(
                     "recent_trace": recent,
                     "nudge": plan.get("_explore_nudge") or "",
                     "filled_refs": plan.get("_filled_refs") or [],
+                    "page_knowledge": page_knowledge,
+                    "recon_warnings": recon_warnings[:8],
                     "snapshot": snapshot[:12000],
                 },
                 ensure_ascii=False,

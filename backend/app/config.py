@@ -21,9 +21,15 @@ class Settings(BaseSettings):
     llm_model: str = "qwen-vl-plus"
     # Comma-separated model ids allowed for POST /ai/generate-testcases (empty = only llm_model)
     llm_allowed_models: str = ""
-    # Explore codegen subagents: generate → headless verify → bounded repair.
-    ui_codegen_verify: bool = True
+    # Explore scripts are produced only by CaseCoder (locator_catalog + trace); no template delivery.
+    # Codegen guard: off = deliver LLM script if async function run exists; strict = full semantic/locator checks.
+    ui_codegen_guard: str = "off"
+    # Headless trial after codegen; users usually trial in session UI. Set true to debug.
+    ui_codegen_verify: bool = False
     ui_codegen_max_repair: int = 2
+    ui_recon_enabled: bool = False
+    ui_recon_max_pages: int = 12
+    ui_recon_max_depth: int = 3
     # Midscene（Node @midscene/web）。未在系统 AI 配置启用档案时回退这些值。
     midscene_model_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     midscene_model_api_key: str = ""

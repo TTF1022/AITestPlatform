@@ -91,12 +91,24 @@ Playwright 升级后浏览器版本号会变，出现上述路径不存在时，
 cd ui-runner
 npm install
 # 国内可加速：npm install --registry=https://registry.npmmirror.com
+# 两条都要跑：顶层 playwright 与 @playwright/cli 内嵌 playwright-core 的 Chromium 修订号可能不同
 npx playwright install chromium
+npx --no-install playwright-cli install-browser chrome-for-testing
+# 若上一条不可用：npx --no-install playwright-cli install
 ```
 
-`ui-runner/.playwright/cli.config.json` 已将 `@playwright/cli` 默认浏览器设为 Chromium（带 `--no-sandbox`），与 Docker 镜像一致；勿改成 `chrome` 除非本机已安装 Google Chrome。
+`ui-runner/.playwright/cli.config.json` 已将 `@playwright/cli` 默认浏览器设为 Chromium（带 `--no-sandbox`），与 Docker 镜像一致；勿改成 `chrome` 除非本机已安装 Google Chrome。升级 `ui-runner` 依赖后若探索报 `chromium-1247` / `Executable doesn't exist`，请在 `ui-runner` 目录**重新执行上述两条 install**。
 
-装完后确认存在：`ui-runner/node_modules/@playwright/cli` 与 `@midscene/web`。然后**重启 Celery Worker** 再发起探索。
+装完后确认存在：`ui-runner/node_modules/@playwright/cli` 与 `@midscene/web`；可用 Node 检查 CLI 浏览器路径是否存在：
+
+```bash
+cd ui-runner
+node -e "const {chromium}=require('@playwright/cli/node_modules/playwright-core'); const p=chromium.executablePath(); require('fs').accessSync(p); console.log('OK', p)"
+```
+
+然后**重启 Celery Worker** 再发起探索。
+
+UI 场景 Agent 默认 **不做 BFS 站点测绘**：在 LangGraph 探索过程中增量写入 `page_knowledge`（图中 Step1+Step2 合一）。需要全站只读 BFS 地图时再设 `UI_RECON_ENABLED=true` 并重启 Worker。
 
 UI 用例可在页面点「录制」：后端会打开有头 Playwright 浏览器，操作结束后编译成 Python 脚本，可在平台编辑后执行。需要先配置 UI 环境（被测站点 Base URL）。
 

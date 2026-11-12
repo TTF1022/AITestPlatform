@@ -16,10 +16,10 @@ from app.services.ai.effective_ai_settings import LlmRuntime
 from app.services.ai import llm as llm_client
 from app.services.ui_automation.ui_node_script import (
     is_runnable_ui_script,
-    matrix_row_to_node_script,
     script_has_assert,
 )
 from app.services.ui_automation.ui_script_midscene_policy import MIDSCENE_SCRIPT_POLICY
+from app.config import settings
 
 log = logging.getLogger(__name__)
 
@@ -143,11 +143,14 @@ def design_cases(
 ) -> list[dict[str, Any]]:
     """Design grounded cases using contiguous ranges over the explored trace."""
     from app.services.ui_automation.ui_explore_report import (
+        MODAL_FRAGMENT_CASE_BAN,
         _apply_login_prefix_to_matrix,
         _collapse_trace_for_bind,
         _finalize_hydrated_row,
+        filter_modal_fragment_matrix,
         _trace_summary_for_derive,
         _trace_item_to_step,
+        test_design_actions,
     )
 
     collapsed = _collapse_trace_for_bind(trace)
@@ -155,6 +158,11 @@ def design_cases(
     if not summary:
         return []
     texts, urls = _observed_evidence(summary)
+    design_actions = test_design_actions(
+        prompt=prompt,
+        goal=goal,
+        checklist=list(checklist or []),
+    )
     messages = [
         {
             "role": "system",
@@ -167,6 +175,11 @@ def design_cases(
                 "负向/字段校验用例设 negative=true、assert_pending=true，variant.field 和 "
                 "variant.mode=empty|required|invalid；不要虚构错误文案。"
                 "登录只作为必要前缀，不要重复设计多条登录用例。"
+                "必须至少有 1 条 happy path：start_i～end_i 覆盖从进入业务模块到至少一次成功提交/保存的连续区间。"
+                "case name 用业务语言（如「新增需求文档并在列表可见」），勿用技术步骤堆砌。"
+                f"{MODAL_FRAGMENT_CASE_BAN}"
+                "若 required_business_actions 非空：须为其中每个动作各至少 1 条 case，"
+                "且 name 中须体现该动作；轨迹中无对应步骤时不要编造，勿用弹窗碎片凑数。"
             ),
         },
         {
@@ -178,6 +191,7 @@ def design_cases(
                     "checklist": list(checklist or [])[:20],
                     "start_path": start_path,
                     "case_name": case_name,
+                    "required_business_actions": design_actions,
                     "trace": summary,
                 },
                 ensure_ascii=False,
@@ -239,10 +253,109 @@ def design_cases(
             row["ready"] = True
             row["has_assert"] = False
         rows.append(row)
+    rows = filter_modal_fragment_matrix(rows)
     return _apply_login_prefix_to_matrix(rows)
 
 
-def _locator_evidence(row: dict[str, Any], trace_slice: list[dict[str, Any]]) -> str:
+def _trace_item_action(item: dict[str, Any]) -> str:
+    kind = str(item.get("kind") or item.get("action") or "").strip().lower()
+    if kind in ("tap", "ai_tap"):
+        return "click"
+    if kind in ("input", "ai_input"):
+        return "fill"
+    if kind == "fill_captcha":
+        return "fill"
+    return kind
+
+
+def build_locator_catalog(
+    trace_slice: list[dict[str, Any]],
+    *,
+    row_steps: list[dict[str, Any]] | None = None,
+    navigation_prefix: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Structured locators + observe hints from explore trace for CaseCoder."""
+    from app.services.ui_automation.playwright_cli_session import is_snapshot_ref_locator
+
+    catalog: list[dict[str, Any]] = []
+    idx = 0
+    for item in [
+        *(navigation_prefix or []),
+        *(row_steps or []),
+        *trace_slice,
+    ]:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "").lower() == "error":
+            continue
+        action = _trace_item_action(item)
+        cli = str(item.get("cli_locator") or "").strip()
+        if cli and is_snapshot_ref_locator(cli):
+            cli = ""
+        selector = str(item.get("selector") or "").strip()
+        if selector and is_snapshot_ref_locator(selector):
+            selector = ""
+        observe = item.get("observe") if isinstance(item.get("observe"), dict) else {}
+        observe_texts = [
+            str(t).strip() for t in (observe.get("new_text") or []) if str(t or "").strip()
+        ]
+        url_after = str(observe.get("url_after") or "").strip()
+        role = str(item.get("role") or "").strip()
+        name = str(item.get("name") or "").strip()
+        placeholder = str(item.get("placeholder") or "").strip()
+        has_locator = bool(cli or placeholder or (role and name) or selector)
+        if action == "goto" or has_locator or observe_texts:
+            entry: dict[str, Any] = {
+                "i": idx,
+                "action": action,
+                "cli_locator": cli,
+                "role": role,
+                "name": name,
+                "placeholder": placeholder,
+                "selector": selector,
+                "observe_texts": observe_texts,
+                "url_after": url_after,
+            }
+            if action in ("fill", "input"):
+                entry["value"] = str(item.get("value") or "")
+            if action == "goto":
+                entry["path"] = _relative_path(
+                    str(item.get("path") or item.get("value") or item.get("target") or "")
+                )
+            if action == "press":
+                entry["key"] = str(item.get("value") or "Enter")
+            catalog.append(entry)
+            idx += 1
+    return catalog
+
+
+def catalog_has_actionable_locators(catalog: list[dict[str, Any]]) -> bool:
+    for entry in catalog:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("action") or "") == "goto" and str(entry.get("path") or "").strip():
+            return True
+        if str(entry.get("cli_locator") or "").strip():
+            return True
+        if str(entry.get("placeholder") or "").strip():
+            return True
+        if str(entry.get("role") or "").strip() and str(entry.get("name") or "").strip():
+            return True
+        if str(entry.get("selector") or "").strip():
+            return True
+    return False
+
+
+def _locator_evidence(
+    row: dict[str, Any],
+    trace_slice: list[dict[str, Any]],
+    *,
+    catalog: list[dict[str, Any]] | None = None,
+) -> str:
+    if catalog:
+        blob = json.dumps(catalog, ensure_ascii=False)
+        if blob:
+            return blob
     values: list[str] = []
     for item in [
         *(row.get("steps") or []),
@@ -472,6 +585,10 @@ def script_semantic_issues(script: str, row: dict[str, Any] | None = None) -> li
     return issues
 
 
+def _codegen_guard_strict() -> bool:
+    return str(settings.ui_codegen_guard or "off").strip().lower() == "strict"
+
+
 def guard_script(
     script: str,
     *,
@@ -479,12 +596,19 @@ def guard_script(
     row: dict[str, Any],
     trace_slice: list[dict[str, Any]],
     credentials: list[str] | None = None,
+    catalog: list[dict[str, Any]] | None = None,
+    fallback_on_error: bool = True,
 ) -> tuple[str, list[str]]:
-    """Reject structurally unsafe output and return the grounded template fallback."""
+    """Reject structurally unsafe output; optionally return grounded template fallback."""
     errors: list[str] = []
     code = _strip_fence(script)
     if not is_runnable_ui_script(code):
         errors.append("缺少 async function run")
+        if not fallback_on_error:
+            return "", errors
+        return draft if draft and is_runnable_ui_script(draft) else "", errors
+    if not _codegen_guard_strict():
+        return code, []
     if not script_has_assert(code) and _OBSERVE_ASSERT not in code:
         errors.append("缺少断言")
     errors.extend(script_semantic_issues(code, row))
@@ -492,14 +616,17 @@ def guard_script(
         if secret and len(secret) >= 4 and secret in code:
             errors.append("包含明文凭据")
             break
-    evidence = _locator_evidence(row, trace_slice)
+    evidence = _locator_evidence(row, trace_slice, catalog=catalog)
+    steps_blob = json.dumps(row.get("steps") or [], ensure_ascii=False)
     for value in _script_locator_literals(code):
         if not value or value == _OBSERVE_ASSERT:
             continue
-        if value not in evidence and value not in json.dumps(row.get("steps") or [], ensure_ascii=False):
+        if value not in evidence and value not in steps_blob:
             errors.append(f"定位器无探索依据: {value[:80]}")
             break
     if errors:
+        if not fallback_on_error:
+            return "", errors
         fallback = draft
         if row.get("assert_pending") and fallback and _OBSERVE_ASSERT not in fallback:
             fallback = fallback.replace(
@@ -518,8 +645,29 @@ def code_case(
     draft: str,
     llm: LlmRuntime,
     credentials: list[str] | None = None,
+    catalog: list[dict[str, Any]] | None = None,
+    llm_primary: bool = False,
+    fallback_on_error: bool | None = None,
 ) -> tuple[str, list[str]]:
-    """Have one CaseCoder subagent refine one grounded template draft."""
+    """Have one CaseCoder subagent write or refine a Playwright script from explore evidence."""
+    if catalog is None:
+        catalog = build_locator_catalog(
+            trace_slice,
+            row_steps=list(row.get("steps") or []),
+            navigation_prefix=list(row.get("navigation_prefix") or []),
+        )
+    primary_rules = (
+        "PRIMARY 模式：禁止照抄 matrix steps 里的空 assert；"
+        "只能使用 locator_catalog 中的 cli_locator 或 role/name/placeholder；"
+        "不得输出 getByText('assert_visible') 或用例标题当断言。"
+        if llm_primary
+        else ""
+    )
+    draft_note = (
+        "template_draft 仅作结构参考，可全部重写。"
+        if llm_primary
+        else "可在 template_draft 基础上润色。"
+    )
     messages = [
         {
             "role": "system",
@@ -527,7 +675,7 @@ def code_case(
                 "你是 UI 自动化 CaseCoder subagent。输出完整 Node.js Playwright 脚本，不要 Markdown。"
                 "必须定义 async function run(page, agent)，不要 import。goto 只能用相对路径。"
                 "账号密码只从 env.username/env.password 等环境变量读取。"
-                "只能使用输入给出的 locator 候选，不得编造定位器；优先 Playwright，"
+                "只能使用输入给出的 locator_catalog / locator_candidates，不得编造定位器；优先 Playwright，"
                 "只有候选为空时才可用 agent.aiTap/aiInput。补充必要的 URL、弹窗、可见性等待。"
                 "每条脚本必须可独立执行：优先 goto navigation.start_path；若为空或不稳定，"
                 "必须在业务操作前按 navigation.steps 重放进入项目和目标模块的菜单步骤。"
@@ -536,8 +684,9 @@ def code_case(
                 "编辑/删除按钮必须限定在目标行或卡片内，确认按钮必须限定在 dialog/form 内。"
                 "新增必须精确断言新增值出现；编辑必须精确断言新值出现；"
                 "删除必须断言目标记录 toHaveCount(0)、not.toBeVisible 或 toBeHidden。"
-                "断言只能来自 observe 或本用例实际写入的值。negative 且 assert_pending 时保留"
+                "断言只能来自 observe_texts 或本用例实际写入的值。negative 且 assert_pending 时保留"
                 f" getByText('{_OBSERVE_ASSERT}') 占位断言，供观察跑替换。"
+                f"{primary_rules}{draft_note}"
                 f"{MIDSCENE_SCRIPT_POLICY}"
             ),
         },
@@ -551,20 +700,32 @@ def code_case(
                         "start_path": row.get("navigation_start_path") or "",
                         "steps": row.get("navigation_prefix") or [],
                     },
-                    "locator_candidates": _locator_evidence(row, trace_slice),
-                    "template_draft": draft,
+                    "locator_catalog": catalog,
+                    "locator_candidates": _locator_evidence(
+                        row, trace_slice, catalog=catalog
+                    ),
+                    **(
+                        {}
+                        if llm_primary
+                        else {"template_draft": draft}
+                    ),
+                    "llm_primary": llm_primary,
                 },
                 ensure_ascii=False,
             )[:28000],
         },
     ]
     raw = _chat(llm, messages, scene="UI Codegen CaseCoder")
+    if fallback_on_error is None:
+        fallback_on_error = not llm_primary
     return guard_script(
         raw,
         draft=draft,
         row=row,
         trace_slice=trace_slice,
         credentials=credentials,
+        catalog=catalog,
+        fallback_on_error=fallback_on_error,
     )
 
 
@@ -666,7 +827,7 @@ def repair_trial_script(
     llm: LlmRuntime,
     credentials: list[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Repair one failed manual trial and reject unsafe or still-semantic-invalid patches."""
+    """Repair one failed manual trial and reject unsafe patches (trial skips semantic lint)."""
     try:
         repaired = _repair_script(script=script, row=row, failure=failure, llm=llm)
     except Exception as ex:  # noqa: BLE001
@@ -674,15 +835,13 @@ def repair_trial_script(
     if repaired == script:
         return script, ["AI 未生成可应用的脚本补丁"]
     def validate(candidate: str, baseline: str) -> list[str]:
-        issues = _unsafe_repair_issues(
+        return _unsafe_repair_issues(
             candidate,
             baseline=baseline,
             row=row,
             failure=failure,
             credentials=credentials,
         )
-        issues.extend(script_semantic_issues(candidate, row))
-        return issues
 
     issues = validate(repaired, script)
     if not issues:
@@ -847,28 +1006,35 @@ def run_codegen_pipeline(
                 )
             grounded_row["steps"] = grounded_steps
         trace_slice = _case_trace(trace, grounded_row)
-        draft = matrix_row_to_node_script(
-            grounded_row,
-            ctx=ctx,
-            start_path=str(grounded_row.get("start_url") or "/"),
+        catalog = build_locator_catalog(
+            trace_slice,
+            row_steps=list(grounded_row.get("steps") or []),
+            navigation_prefix=list(nav["steps"] or []),
         )
-        if grounded_row.get("assert_pending") and draft and _OBSERVE_ASSERT not in draft:
-            draft = draft.replace(
-                "\n}",
-                f"\n  await expect(page.getByText('{_OBSERVE_ASSERT}')).toBeVisible();\n}}",
-                1,
-            )
-        try:
-            code, guard_errors = code_case(
-                row=grounded_row,
-                trace_slice=trace_slice,
-                draft=draft,
-                llm=llm,
-                credentials=credentials,
-            )
-        except Exception as ex:  # noqa: BLE001
-            log.warning("CaseCoder failed for %s: %s", row.get("id"), ex)
-            code, guard_errors = draft, [f"CaseCoder 失败: {ex}"]
+        if (
+            _codegen_guard_strict()
+            and not catalog_has_actionable_locators(catalog)
+        ):
+            code, guard_errors = "", ["探索缺少稳定 locator，无法 LLM 生成脚本"]
+        else:
+            try:
+                code, guard_errors = code_case(
+                    row=grounded_row,
+                    trace_slice=trace_slice,
+                    draft="",
+                    llm=llm,
+                    credentials=credentials,
+                    catalog=catalog,
+                    llm_primary=True,
+                    fallback_on_error=False,
+                )
+            except Exception as ex:  # noqa: BLE001
+                log.warning("CaseCoder failed for %s: %s", row.get("id"), ex)
+                code, guard_errors = "", [f"CaseCoder 失败: {ex}"]
+        if _codegen_guard_strict():
+            deliverable = bool(code) and not guard_errors
+        else:
+            deliverable = bool(str(code or "").strip())
         return {
             "id": str(grounded_row.get("id") or "TC"),
             "name": str(
@@ -884,7 +1050,7 @@ def run_codegen_pipeline(
                 )
             ),
             "code": code,
-            "ready": bool(code) and not verify,
+            "ready": deliverable and not verify,
             "verify_status": "skipped" if not verify else "pending",
             "verify_error": "",
             "attempts": 0,

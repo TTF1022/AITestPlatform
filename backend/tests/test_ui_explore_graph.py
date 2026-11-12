@@ -792,6 +792,73 @@ def test_run_ui_explore_graph_cancel_raises_manual_stop():
     assert plan.get("_explore_finish_reason") == "cancelled"
 
 
+def test_dom_modal_skips_background_opener_when_snapshot_lacks_dialog():
+    """Regression: ant-modal-wrap without dialog line in a11y snapshot (shallow depth)."""
+    from app.services.ui_automation.playwright_cli_session import PlaywrightCliSession
+
+    shallow = (
+        '- button "新建项目" [ref=e43] [cursor=pointer]\n'
+        '- link "已有项目" [ref=e53] [cursor=pointer]\n'
+    )
+    appendix = (
+        '- dialog "（DOM 可见弹窗）"\n'
+        '  - textbox "名称" [ref=dom1]\n'
+        '  - button "创建" [ref=dom2]\n'
+    )
+    combined = shallow + "\n" + appendix
+    fake_cli = PlaywrightCliSession.__new__(PlaywrightCliSession)
+    fake_cli.dom_modal_visible = MagicMock(return_value=True)
+    fake_cli.dom_dialog_control_candidates = MagicMock(
+        return_value=[
+            {"role": "textbox", "name": "名称"},
+            {"role": "button", "name": "创建"},
+        ]
+    )
+    fake_cli.snapshot = MagicMock(return_value=combined)
+    fake_cli.snapshot_for_explore = MagicMock(return_value=combined)
+    fake_cli.open = MagicMock()
+    fake_cli.click = MagicMock()
+    fake_cli.fill = MagicMock()
+    fake_cli.generate_locator = MagicMock(return_value='page.getByRole("button", { name: "x" })')
+    fake_cli.cdp_endpoint = None
+    fake_cli.screenshot = MagicMock(return_value=b"")
+    logs: list[str] = []
+    decisions = [
+        {
+            "action": "click",
+            "selector": "e43",
+            "name": "新建项目",
+            "reason": "再点新建项目",
+        },
+        {
+            "action": "fill",
+            "selector": "dom1",
+            "role": "textbox",
+            "name": "名称",
+            "value": "demo-proj",
+        },
+        {"action": "done"},
+    ]
+
+    with patch(
+        "app.services.ui_automation.ui_explore_graph.decide_next_action",
+        side_effect=lambda **_: decisions.pop(0),
+    ):
+        run_ui_explore_graph(
+            base_url="https://example.com",
+            plan={"goal": "新建项目", "start_path": "/"},
+            ctx={},
+            llm_cfg=MagicMock(),
+            max_steps=8,
+            session=fake_cli,
+            on_log=logs.append,
+        )
+    assert not any(
+        call.args and call.args[0] == "e43" for call in fake_cli.click.call_args_list
+    )
+    assert any("跳过背景" in m for m in logs)
+
+
 def test_open_dialog_skips_background_click_and_nudges():
     """Dialog open + click background opener ref → skip_act, no cli.click."""
     dialog_snap = (

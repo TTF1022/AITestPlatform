@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.schemas.ui_automation.ui_automation import BrowserName
+
 
 class UiScenarioAgentSessionCreate(BaseModel):
     prompt: str = Field(default="", max_length=8000)
@@ -87,11 +89,30 @@ class UiScenarioAgentMessage(BaseModel):
         return None
 
 
+class UiScenarioAgentCaseOverride(BaseModel):
+    id: str = Field(..., max_length=64)
+    code: str = Field(..., max_length=200000)
+
+
 class UiScenarioAgentConfirm(BaseModel):
     action: Literal["confirm", "cancel"]
     name: str | None = Field(default=None, max_length=512)
     script: str | None = Field(default=None, max_length=200000)
     status: Literal["draft", "ready"] = "ready"
+    case_ids: list[str] | None = None
+    case_overrides: list[UiScenarioAgentCaseOverride] | None = None
+    create_suite: bool = True
+    suite_name: str | None = Field(default=None, max_length=512)
+    suite_description: str | None = Field(default=None, max_length=65535)
+    suite_env_id: int | None = None
+    suite_browsers: list[BrowserName] | None = None
+    suite_stop_on_fail: bool | None = None
+
+    @model_validator(mode="after")
+    def _reject_empty_case_ids(self) -> UiScenarioAgentConfirm:
+        if self.action == "confirm" and self.case_ids is not None and len(self.case_ids) == 0:
+            raise ValueError("case_ids 不能为空")
+        return self
 
 
 class UiScenarioAgentTrialRun(BaseModel):
@@ -102,6 +123,10 @@ class UiScenarioAgentTrialRun(BaseModel):
 
 class UiScenarioAgentTrialRepair(BaseModel):
     case_id: str = Field(default="", max_length=64)
+
+
+class UiScenarioAgentTrialRepairApply(BaseModel):
+    script: str = Field(..., max_length=200000)
 
 
 class UiScenarioAgentSessionSummary(BaseModel):
@@ -137,6 +162,7 @@ class UiScenarioAgentSessionOut(BaseModel):
     dry_run_error: str = ""
     error_message: str = ""
     saved_ui_case_id: int | None = None
+    saved_ui_suite_id: int | None = None
     run_id: int | None = None
     case_run_id: int | None = None
     execution_mode: str = "explore_codegen"

@@ -211,9 +211,28 @@ export default function UiCaseList() {
       const res = await apiFetch(`/api/v1/projects/${pid}/ui-cases/${id}`, { method: 'DELETE' })
       if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null))
     },
-    onSuccess: () => {
+    onSuccess: (_, id) => {
       qc.invalidateQueries({ queryKey: ['ui-cases', pid] })
+      setSelectedRowKeys((prev) => prev.filter((x) => x !== id))
       message.success('已删除')
+    },
+    onError: (e) => message.error(errText(e)),
+  })
+
+  const removeBatch = useMutation({
+    mutationFn: async (ids: number[]) =>
+      apiJson<{ deleted: number }>(`/api/v1/projects/${pid}/ui-cases/batch-delete`, {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      }),
+    onSuccess: (res, ids) => {
+      qc.invalidateQueries({ queryKey: ['ui-cases', pid] })
+      setSelectedRowKeys([])
+      if (editOpen && editCases.some((c) => ids.includes(c.id))) {
+        setEditOpen(false)
+        setEditCases([])
+      }
+      message.success(`已删除 ${res.deleted} 条`)
     },
     onError: (e) => message.error(errText(e)),
   })
@@ -525,6 +544,19 @@ export default function UiCaseList() {
           >
             AI 改脚本{selectedRowKeys.length > 0 ? `（${selectedRowKeys.length}）` : ''}
           </Button>
+          <Popconfirm
+            title={`确定删除选中的 ${selectedRowKeys.length} 条用例？`}
+            disabled={selectedRowKeys.length === 0}
+            onConfirm={() => removeBatch.mutate(selectedRowKeys)}
+          >
+            <Button
+              danger
+              disabled={selectedRowKeys.length === 0}
+              loading={removeBatch.isPending}
+            >
+              批量删除{selectedRowKeys.length > 0 ? `（${selectedRowKeys.length}）` : ''}
+            </Button>
+          </Popconfirm>
           <Input.Search
             allowClear
             placeholder="搜索用例名称"

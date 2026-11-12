@@ -4,6 +4,7 @@ from typing import Any
 
 from app.services.ai.effective_ai_settings import LlmRuntime
 from app.services.ui_automation import ui_codegen_agents as agents
+from app.services.ui_automation.ui_node_script import matrix_to_case_scripts
 
 
 LLM = LlmRuntime(api_base="http://llm", api_key="test", model="test", allowed_models_csv="")
@@ -47,6 +48,29 @@ def _trace() -> list[dict[str, Any]]:
             },
         },
     ]
+
+
+def test_design_cases_filters_modal_fragment_cases(monkeypatch) -> None:
+    monkeypatch.setattr(
+        agents,
+        "_chat",
+        lambda *_args, **_kwargs: """
+        {"cases":[
+          {"id":"TC-01","name":"新增需求文档","start_i":0,"end_i":2,"asserts":[]},
+          {"id":"TC-02","name":"取消并重新打开新建项目弹窗","start_i":0,"end_i":1,"asserts":[]}
+        ]}
+        """,
+    )
+    rows = agents.design_cases(
+        prompt="需求 CRUD",
+        goal="需求增删改查",
+        trace=_trace(),
+        llm=LLM,
+        start_path="/users",
+    )
+    names = [r.get("name") for r in rows]
+    assert any("新增需求" in str(n) for n in names)
+    assert not any("重新打开" in str(n) for n in names)
 
 
 def test_design_cases_keeps_only_grounded_asserts(monkeypatch) -> None:
@@ -100,7 +124,66 @@ def test_negative_case_is_pending_without_inventing_error(monkeypatch) -> None:
     assert all("__INVALID__" not in str(step.get("value", "")) for step in row["steps"])
 
 
-def test_guard_falls_back_for_ungrounded_locator() -> None:
+def test_matrix_to_case_scripts_leaves_codegen_pending() -> None:
+    rows = matrix_to_case_scripts(
+        [{"id": "TC-1", "name": "用例", "ready": True, "steps": [{"action": "goto", "target": "/"}]}],
+        start_path="/",
+    )
+    assert rows[0]["code"] == ""
+    assert rows[0]["ready"] is False
+    assert rows[0].get("codegen_pending") is True
+
+
+def test_build_locator_catalog_from_trace() -> None:
+    catalog = agents.build_locator_catalog(_trace())
+    assert len(catalog) >= 3
+    click = next(e for e in catalog if e.get("action") == "click")
+    assert "新增用户" in click.get("cli_locator", "")
+    assert agents.catalog_has_actionable_locators(catalog)
+
+
+def test_guard_off_delivers_ungrounded_script(monkeypatch) -> None:
+    monkeypatch.setattr(agents.settings, "ui_codegen_guard", "off")
+    bad = (
+        "async function run(page, agent) {\n"
+        "  await page.getByRole('button', { name: '不存在按钮' }).click();\n"
+        "}\n"
+    )
+    code, errors = agents.guard_script(
+        bad,
+        draft="",
+        row={"steps": []},
+        trace_slice=_trace(),
+        fallback_on_error=False,
+    )
+    assert "不存在按钮" in code
+    assert errors == []
+
+
+def test_guard_primary_does_not_fallback(monkeypatch) -> None:
+    monkeypatch.setattr(agents.settings, "ui_codegen_guard", "strict")
+    draft = "async function run(page, agent) {\n  await page.goto('/');\n}\n"
+    bad = (
+        "async function run(page, agent) {\n"
+        "  await page.getByRole('button', { name: '不存在按钮' }).click();\n"
+        "  await expect(page.getByText('用户管理')).toBeVisible();\n"
+        "}\n"
+    )
+    catalog = agents.build_locator_catalog(_trace())
+    code, errors = agents.guard_script(
+        bad,
+        draft=draft,
+        row={"steps": []},
+        trace_slice=_trace(),
+        catalog=catalog,
+        fallback_on_error=False,
+    )
+    assert code == ""
+    assert errors
+
+
+def test_guard_falls_back_for_ungrounded_locator(monkeypatch) -> None:
+    monkeypatch.setattr(agents.settings, "ui_codegen_guard", "strict")
     draft = (
         "async function run(page, agent) {\n"
         "  await page.goto('/users');\n"
@@ -362,6 +445,126 @@ async function run(page, agent) {
         script, {"id": "tc-requirement-delete", "name": "删除需求文档"}
     )
     assert any("缺少进入目标项目/模块" in issue for issue in issues)
+
+
+def test_run_codegen_pipeline_no_template_on_failure(monkeypatch) -> None:
+    monkeypatch.setattr(agents.settings, "ui_codegen_guard", "strict")
+
+    def bad_code_case(**_kwargs: Any) -> tuple[str, list[str]]:
+        return "", ["定位器无探索依据: 幻觉"]
+
+    monkeypatch.setattr(agents, "code_case", bad_code_case)
+    matrix = [
+        {
+            "id": "TC-01",
+            "name": "新增用户",
+            "ready": True,
+            "steps": [
+                {
+                    "action": "click",
+                    "name": "新增用户",
+                    "role": "button",
+                    "cli_locator": "page.getByRole('button', { name: '新增用户' })",
+                    "driver": "playwright",
+                    "ready": True,
+                }
+            ],
+        }
+    ]
+    rows, _ = agents.run_codegen_pipeline(
+        matrix=matrix,
+        trace=_trace(),
+        llm=LLM,
+        base_url="https://app.test",
+        ctx={},
+        verify=False,
+    )
+    assert rows[0]["code"] == ""
+    assert rows[0]["ready"] is False
+    assert rows[0]["guard_errors"]
+
+
+def test_run_codegen_pipeline_always_calls_casecoder(monkeypatch) -> None:
+    called = {"n": 0}
+    good = (
+        "async function run(page, agent) {\n"
+        "  await page.getByRole('button', { name: '保存' }).click();\n"
+        "  await expect(page.getByText('ok')).toBeVisible();\n"
+        "}\n"
+    )
+
+    def track_code_case(**_kwargs: Any) -> tuple[str, list[str]]:
+        called["n"] += 1
+        return good, []
+
+    monkeypatch.setattr(agents, "code_case", track_code_case)
+    matrix = [
+        {
+            "id": "TC-01",
+            "name": "主流程",
+            "ready": True,
+            "steps": [
+                {
+                    "action": "click",
+                    "name": "保存",
+                    "role": "button",
+                    "cli_locator": "page.getByRole('button', { name: '保存' })",
+                    "driver": "playwright",
+                    "ready": True,
+                }
+            ],
+        }
+    ]
+    rows, _ = agents.run_codegen_pipeline(
+        matrix=matrix,
+        trace=[],
+        llm=LLM,
+        base_url="https://app.test",
+        ctx={},
+        verify=False,
+    )
+    assert called["n"] == 1
+    assert "getByRole" in rows[0]["code"]
+
+
+def test_run_codegen_pipeline_skips_headless_verify(monkeypatch) -> None:
+    executed = False
+
+    def execute(**_kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal executed
+        executed = True
+        return []
+
+    script = (
+        "async function run(page, agent) {\n"
+        "  await page.goto('/');\n"
+        "  await expect(page).toBeVisible();\n"
+        "}\n"
+    )
+    monkeypatch.setattr(agents, "code_case", lambda **_kwargs: (script, []))
+    matrix = [
+        {
+            "id": "TC-01",
+            "name": "主流程",
+            "ready": True,
+            "steps": [{"action": "goto", "target": "/", "driver": "playwright", "ready": True}],
+        }
+    ]
+    rows, auth_path = agents.run_codegen_pipeline(
+        matrix=matrix,
+        trace=[],
+        llm=LLM,
+        base_url="https://app.test",
+        ctx={},
+        verify=False,
+        execute=execute,
+    )
+    assert executed is False
+    assert auth_path is None
+    assert len(rows) == 1
+    assert rows[0]["verify_status"] == "skipped"
+    assert rows[0]["ready"] is True
+    assert "async function run" in rows[0]["code"]
 
 
 def test_navigation_context_uses_observed_module_path_and_menu_prefix() -> None:

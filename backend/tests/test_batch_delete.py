@@ -141,3 +141,45 @@ def test_test_cases_batch_delete():
     listed = client.get(f"/api/v1/projects/{pid}/test-cases/?page=1&page_size=50", headers=h)
     assert listed.json()["total"] == 1
     assert listed.json()["items"][0]["id"] == ids[2]
+
+
+def test_ui_cases_batch_delete():
+    _user("bd_ui_case", "p")
+    tok = _login("bd_ui_case", "p")
+    pid = _project(tok, "BdUiCase")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    ids = []
+    for i in range(3):
+        r = client.post(
+            f"/api/v1/projects/{pid}/ui-cases/",
+            headers=h,
+            json={
+                "name": f"ui{i}",
+                "script": 'def run(page):\n    page.goto("/")\n',
+                "status": "draft",
+            },
+        )
+        assert r.status_code == 201, r.text
+        ids.append(r.json()["id"])
+
+    empty = client.post(
+        f"/api/v1/projects/{pid}/ui-cases/batch-delete",
+        headers=h,
+        json={"ids": []},
+    )
+    assert empty.status_code == 422
+
+    res = client.post(
+        f"/api/v1/projects/{pid}/ui-cases/batch-delete",
+        headers=h,
+        json={"ids": ids[:2] + [ids[0], 999999]},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["deleted"] == 2
+
+    listed = client.get(f"/api/v1/projects/{pid}/ui-cases/?page=1&page_size=50", headers=h)
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 1
+    assert listed.json()["items"][0]["id"] == ids[2]

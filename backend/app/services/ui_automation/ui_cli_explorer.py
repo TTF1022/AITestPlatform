@@ -150,6 +150,118 @@ def snapshot_has_open_dialog(snapshot: str) -> bool:
     return any(row.get("kind") == "dialog" for row in _snapshot_controls(snapshot))
 
 
+_DIALOG_OPENER_NAME = re.compile(
+    r"新建|新增|创建|添加|登记|录入|^add$|^new$|^create$",
+    re.I,
+)
+
+
+def _cli_dom_modal_visible(cli: Any | None) -> bool:
+    """DOM modal probe only on real CDP sessions (avoids MagicMock truthy defaults)."""
+    if cli is None or not isinstance(cli, PlaywrightCliSession):
+        return False
+    return bool(cli.dom_modal_visible())
+
+
+def modal_open_for_explore(cli: Any | None, snapshot: str) -> bool:
+    """Modal open per a11y snapshot and/or live DOM (Ant Design wrap / role=dialog)."""
+    if snapshot_has_open_dialog(snapshot):
+        return True
+    return _cli_dom_modal_visible(cli)
+
+
+def format_dom_dialog_candidates(cli: Any | None) -> str:
+    """Lines for nudge when snapshot missed dialog but DOM still shows a modal."""
+    if not _cli_dom_modal_visible(cli):
+        return ""
+    getter = getattr(cli, "dom_dialog_control_candidates", None)
+    if not callable(getter):
+        return ""
+    rows = getter()
+    if not rows:
+        return ""
+    lines: list[str] = []
+    for row in rows:
+        role = str(row.get("role") or "button").strip().lower()
+        name = str(row.get("name") or "").strip()
+        acc = str(row.get("accessible_name") or "").strip()
+        dom_id = str(row.get("dom_id") or "").strip()
+        ph = str(row.get("placeholder") or "").strip()
+        if not name and not dom_id:
+            continue
+        hints: list[str] = []
+        if dom_id:
+            hints.append(f"建议selector=#{dom_id}")
+        if acc and acc != name:
+            hints.append(f'accessible_name="{acc}"')
+        elif name:
+            hints.append(f'role={role}[name="{name}"]')
+            hints.append('必填项可能显示为「* 名称」')
+        if ph:
+            hints.append(f'placeholder="{ph}"')
+        hint = " ".join(hints)
+        label = name or dom_id or ph
+        lines.append(f'- {role} "{label}"' + (f" ({hint})" if hint else ""))
+    return "\n".join(lines)
+
+
+def dialog_opener_ref_from_decision(decision: dict[str, Any]) -> str:
+    """Ref of a click that likely opens a modal (新建/新增…)."""
+    if str(decision.get("action") or "").strip().lower() != "click":
+        return ""
+    blob = " ".join(
+        str(decision.get(k) or "")
+        for k in ("name", "reason", "selector", "role")
+    )
+    if not _DIALOG_OPENER_NAME.search(blob):
+        return ""
+    sel = str(decision.get("selector") or "").strip()
+    if is_element_ref(sel):
+        try:
+            return normalize_ref(sel)
+        except ValueError:
+            return sel.lower()
+    return ""
+
+
+def should_skip_background_under_modal(
+    cli: Any | None,
+    snapshot: str,
+    *,
+    action: str,
+    selector: str,
+    dialog_expected: bool = False,
+    dialog_opener_refs: list[str] | None = None,
+) -> bool:
+    """True when act should skip click/fill on background refs (avoid ant-modal-wrap timeout)."""
+    act = str(action or "").strip().lower()
+    if act not in ("click", "fill"):
+        return False
+    if not is_element_ref(selector):
+        return False
+    try:
+        ref = normalize_ref(selector)
+    except ValueError:
+        return False
+    openers = {str(r).strip().lower() for r in (dialog_opener_refs or []) if str(r).strip()}
+    if ref in openers and (dialog_expected or modal_open_for_explore(cli, snapshot)):
+        return True
+    if not modal_open_for_explore(cli, snapshot) and not dialog_expected:
+        return False
+    if snapshot_has_open_dialog(snapshot):
+        scoped = dialog_scoped_controls(snapshot)
+        if scoped:
+            return not ref_in_dialog_scope(snapshot, ref)
+        if str(ref).startswith("dom"):
+            return False
+        return True
+    if dialog_expected or modal_open_for_explore(cli, snapshot):
+        if str(ref).startswith("dom"):
+            return False
+        return True
+    return False
+
+
 def dialog_scoped_controls(snapshot: str) -> list[dict[str, Any]]:
     """Controls inside the last open dialog block; empty if no dialog."""
     controls = _snapshot_controls(snapshot)
@@ -237,7 +349,12 @@ def format_snapshot_action_candidates(snapshot: str, *, limit: int = 24) -> str:
     return header + "\n".join(lines)
 
 
-def modal_intercept_nudge(snapshot: str, *, error: str = "") -> str:
+def modal_intercept_nudge(
+    snapshot: str,
+    *,
+    error: str = "",
+    dom_candidates: str = "",
+) -> str:
     """Nudge after pointer-intercept / ant-modal failures."""
     err = (error or "").strip()
     prefix = (
@@ -245,7 +362,16 @@ def modal_intercept_nudge(snapshot: str, *, error: str = "") -> str:
         if err
         else "弹窗遮罩挡住了背景控件。"
     )
-    cand = format_snapshot_action_candidates(snapshot)
+    if snapshot_has_open_dialog(snapshot):
+        cand = format_snapshot_action_candidates(snapshot)
+    elif dom_candidates.strip():
+        cand = (
+            "弹窗已打开（DOM 检测），仅操作下列弹窗内控件；"
+            "禁止再点背景「打开弹窗」按钮（ref=dom* 请用 role+name）：\n"
+            + dom_candidates.strip()
+        )
+    else:
+        cand = format_snapshot_action_candidates(snapshot)
     body = (
         f"{prefix}"
         "遮罩已挡背景，禁止再点打开弹窗的原按钮；请 fill 弹窗内输入框或 click 弹窗内确认/创建。"
@@ -1219,7 +1345,64 @@ def _action_from_decision(
         # Read image is midscene; input box stays playwright in codegen.
         if row.get("driver") == "midscene" and not decision.get("prompt"):
             row["driver"] = "playwright"
+    return _finalize_trace_row(row)
+
+
+_MODAL_FIELD_HINT = re.compile(
+    r"\*\s*名称|^\s*\*\s*标题|标题|Markdown|导入正文|上传附件",
+    re.I,
+)
+_MODAL_OPENER_HINT = re.compile(r"新建项目|新建需求|创建|新增", re.I)
+
+
+def _finalize_trace_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Trace write contract: fill steps use textbox role for codegen."""
+    kind = str(row.get("kind") or row.get("action") or "").lower()
+    if kind not in ("fill", "fill_captcha") and row.get("action") != "fill":
+        return row
+    role = str(row.get("role") or "").strip().lower()
+    if role in ("", "button", "link", "generic"):
+        row["role"] = "textbox"
+    cli = str(row.get("cli_locator") or "")
+    if re.search(r"getByRole\(\s*['\"]button['\"]", cli, re.I):
+        m = re.search(r"name:\s*([^,}]+)", cli)
+        if m:
+            name_lit = m.group(1).strip()
+            row["cli_locator"] = f"page.getByRole('textbox', {{ name: {name_lit} }})"
+            row["selector"] = row["cli_locator"]
+    elif row.get("role") == "textbox" and row.get("name") and not cli:
+        name = json.dumps(str(row["name"]), ensure_ascii=False)
+        row["cli_locator"] = f"page.getByRole('textbox', {{ name: {name} }})"
+        row["selector"] = row["cli_locator"]
     return row
+
+
+def should_block_fill_before_modal_open(
+    cli: Any,
+    snapshot: str,
+    decision: dict[str, Any],
+    trace: list[dict[str, Any]],
+) -> bool:
+    """Reject fills on modal-only fields when dialog is not open and no opener click yet."""
+    if str(decision.get("action") or "").strip().lower() != "fill":
+        return False
+    if modal_open_for_explore(cli, snapshot):
+        return False
+    blob = " ".join(
+        str(decision.get(k) or "") for k in ("name", "placeholder", "locate", "role")
+    )
+    if not _MODAL_FIELD_HINT.search(blob):
+        return False
+    for item in reversed(trace[-20:]):
+        if not isinstance(item, dict) or item.get("status") == "error":
+            continue
+        if str(item.get("kind") or item.get("action") or "") != "click":
+            continue
+        if _MODAL_OPENER_HINT.search(
+            " ".join(str(item.get(k) or "") for k in ("name", "locate", "reason"))
+        ):
+            return False
+    return True
 
 
 def _execute_captcha_midscene_read(
@@ -1550,25 +1733,39 @@ def apply_cli_decision(
                 _clear_then_fill(cli, ref, str(val or ""))
             locator_expr = recover_durable_locator(cli, ref, decision)
         else:
-            if action == "click":
-                cli.click(target)
-            else:
-                if _is_captcha_decision(decision):
-                    row = _action_from_decision(decision, kind_override="fill_captcha")
-                    row["status"] = "ok"
-                    rows.append(row)
-                    _log(format_cli_action_log("fill", decision, ctx=ctx) + " · 验证码框已记录")
-                    return rows, url
-                _clear_then_fill(cli, target, str(val or ""))
-            locator_expr = target if target.startswith("page.") else ""
-            if not locator_expr and target.startswith("placeholder="):
-                ph = target.split("=", 1)[1].strip().strip("\"'")
-                decision["placeholder"] = ph
-            if not locator_expr and target.startswith("label="):
-                decision["name"] = target.split("=", 1)[1].strip().strip("\"'")
-                decision["role"] = decision.get("role") or "textbox"
-            if not locator_expr and target.startswith("role="):
-                decision["selector"] = target
+            cdp_ok = False
+            locator_expr = ""
+            if isinstance(cli, PlaywrightCliSession) and cli.active_page():
+                if action == "fill":
+                    cdp_ok, locator_expr = cli.cdp_fill(
+                        decision, target, str(val or ""), timeout_ms=cli.timeout_ms
+                    )
+                elif action == "click":
+                    cdp_ok, locator_expr = cli.cdp_click(
+                        decision, target, timeout_ms=cli.timeout_ms
+                    )
+            if not cdp_ok:
+                if action == "click":
+                    cli.click(target)
+                else:
+                    if _is_captcha_decision(decision):
+                        row = _action_from_decision(decision, kind_override="fill_captcha")
+                        row["status"] = "ok"
+                        rows.append(row)
+                        _log(format_cli_action_log("fill", decision, ctx=ctx) + " · 验证码框已记录")
+                        return rows, url
+                    _clear_then_fill(cli, target, str(val or ""))
+                locator_expr = target if target.startswith("page.") else ""
+                if not locator_expr and target.startswith("placeholder="):
+                    ph = target.split("=", 1)[1].strip().strip("\"'")
+                    decision["placeholder"] = ph
+                if not locator_expr and target.startswith("label="):
+                    decision["name"] = target.split("=", 1)[1].strip().strip("\"'")
+                    decision["role"] = decision.get("role") or "textbox"
+                if not locator_expr and target.startswith("role="):
+                    decision["selector"] = target
+            elif locator_expr and not decision.get("cli_locator"):
+                decision["cli_locator"] = locator_expr
         promoted = _promote_to_agent_if_no_locator(
             decision,
             action=action,
@@ -1600,6 +1797,19 @@ def apply_cli_decision(
         _log(
             format_cli_action_log(action, decision, locator=locator_expr, ctx=ctx) + suffix
         )
+        return rows, url
+
+    if action == "wait_for":
+        ok = False
+        if isinstance(cli, PlaywrightCliSession):
+            ok = cli.cdp_wait_for(decision, timeout_ms=cli.timeout_ms)
+        if not ok:
+            raise ValueError(f"wait_for 失败: {decision.get('selector') or decision.get('value')}")
+        row = _action_from_decision(decision, kind_override="wait_for")
+        row["status"] = "ok"
+        row["driver"] = "playwright"
+        rows.append(row)
+        _log(format_cli_action_log("wait_for", decision, ctx=ctx))
         return rows, url
 
     if action == "press":

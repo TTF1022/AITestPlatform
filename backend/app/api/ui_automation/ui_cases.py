@@ -7,7 +7,7 @@ from app.models.project.project import ProjectMember
 from app.models.functional.testcase import TestCase
 from app.models.ui_automation.ui_automation import UiCase, UiEnvironment, UiRun
 from app.models.identity.user import User
-from app.schemas.page import Page
+from app.schemas.page import BatchDeleteOut, BatchDeleteRequest, Page
 from app.schemas.ui_automation.ui_automation import (
     UiCaseCreate,
     UiCaseOut,
@@ -21,6 +21,8 @@ from app.services.ui_automation.ui_env_auth import normalize_auth_mode
 from app.services.ui_automation.ui_run_executor import execute_ui_run
 from app.tasks.ui_automation.run_ui_case import enqueue_run_ui_case
 from app.user_messages import (
+    BATCH_DELETE_EMPTY,
+    BATCH_DELETE_LIMIT,
     MANUAL_CASE_NOT_IN_PROJECT,
     UI_CASE_NOT_FOUND,
     UI_ENV_NOT_FOUND,
@@ -195,6 +197,42 @@ def create_case(
     db.commit()
     db.refresh(row)
     return _case_out(row)
+
+
+def _dedupe_batch_delete_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ids:
+        cid = int(raw)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cid)
+    if not out:
+        raise AppError("bad_request", BATCH_DELETE_EMPTY, status_code=400)
+    if len(out) > 100:
+        raise AppError("bad_request", BATCH_DELETE_LIMIT, status_code=400)
+    return out
+
+
+@router.post("/batch-delete", response_model=BatchDeleteOut)
+def batch_delete_cases(
+    project_id: int,
+    body: BatchDeleteRequest,
+    db: Session = Depends(get_db),
+    _: ProjectMember = Depends(require_project_role("admin")),
+) -> BatchDeleteOut:
+    ids = _dedupe_batch_delete_ids(body.ids)
+    rows = (
+        db.query(UiCase)
+        .filter(UiCase.project_id == project_id, UiCase.id.in_(ids))
+        .all()
+    )
+    deleted = len(rows)
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return BatchDeleteOut(deleted=deleted)
 
 
 @router.get("/{case_id}", response_model=UiCaseOut)

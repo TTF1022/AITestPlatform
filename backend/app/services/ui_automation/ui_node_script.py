@@ -357,6 +357,13 @@ def _fill_statement(
     # Prefer Playwright even when explore tagged driver=midscene.
     explore_loc = _explore_page_locator(action)
     if explore_loc:
+        if re.search(r"getByRole\(\s*['\"]button['\"]", explore_loc, re.I):
+            explore_loc = re.sub(
+                r"getByRole\(\s*['\"]button['\"]",
+                "getByRole('textbox'",
+                explore_loc,
+                count=1,
+            )
         if re.search(r"\.(fill|click)\s*\(", explore_loc):
             return f"await {explore_loc};"
         return f"await {explore_loc}.fill({expr});"
@@ -591,26 +598,10 @@ def matrix_to_case_scripts(
             idx > 0 and not _is_login_case_name(name)
         )
         code = ""
+        codegen_pending = False
         if ready:
-            code = matrix_row_to_node_script(
-                row,
-                ctx=ctx,
-                username=username,
-                password=password,
-                start_path=start_path or str(row.get("start_url") or "/"),
-            )
-            if script_has_missing_stable_locator(code):
-                # Fail-loud codegen must not ship as ready
-                ready = False
-                code = ""
-            elif needs_auth and code and "// auth:" not in code:
-                code = (
-                    "// auth: reuse storageState from login case (dry-run loads saved auth)\n"
-                    + code
-                )
-            if code and not script_has_assert(code):
-                # Still emit code; dry-run gate will fail if no assert
-                pass
+            ready = False
+            codegen_pending = True
         entry: dict[str, Any] = {
             "id": cid,
             "name": name,
@@ -620,6 +611,8 @@ def matrix_to_case_scripts(
             "needs_auth": needs_auth and not _is_login_case_name(name),
             "is_login": _is_login_case_name(name),
         }
+        if codegen_pending:
+            entry["codegen_pending"] = True
         mid = row.get("manual_case_id")
         if mid is not None:
             try:

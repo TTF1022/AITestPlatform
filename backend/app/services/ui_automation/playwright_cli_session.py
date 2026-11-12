@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -41,6 +42,39 @@ _LOCATOR_LINE = re.compile(
     r"(page\.(?:getBy(?:Role|Label|Placeholder|Text|TestId)|locator)\([^;\n]+\)(?:\.[a-zA-Z]+\([^)]*\))?)",
     re.I,
 )
+_SNAPSHOT_DIALOG_LINE = re.compile(r"^\s*-\s+dialog\b", re.I | re.M)
+
+
+def _cli_playwright_core_pkg() -> Path | None:
+    core = _RUNNER_DIR / "node_modules" / "@playwright" / "cli" / "node_modules" / "playwright-core"
+    return core if core.is_dir() else None
+
+
+def _cli_chromium_executable_path() -> str:
+    """Resolve the Chromium binary path required by @playwright/cli's bundled playwright-core."""
+    core = _cli_playwright_core_pkg()
+    if core is None:
+        return ""
+    js = (
+        f"const {{ chromium }} = require({json.dumps(str(core))}); "
+        "process.stdout.write(chromium.executablePath());"
+    )
+    try:
+        proc = subprocess.run(
+            ["node", "-e", js],
+            cwd=str(_RUNNER_DIR),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
 
 
 def cli_ready() -> str | None:
@@ -49,6 +83,16 @@ def cli_ready() -> str | None:
         return (
             f"未安装 @playwright/cli（缺少 {cli_pkg}）。"
             f"请在 {_RUNNER_DIR} 目录执行：npm install"
+        )
+    exe = _cli_chromium_executable_path()
+    if exe and not Path(exe).is_file():
+        return (
+            f"playwright-cli 所需的 Chromium 未安装（期望可执行文件：{exe}）。"
+            f"请在 {_RUNNER_DIR} 目录执行："
+            "npx --no-install playwright-cli install-browser chrome-for-testing"
+            "（若失败可试 npx --no-install playwright-cli install）；"
+            "另建议 npx playwright install chromium（CDP/Midscene 路径）。"
+            "安装完成后重启 Celery Worker。"
         )
     return None
 
@@ -217,11 +261,399 @@ class PlaywrightCliSession:
     def goto(self, url: str) -> None:
         self.run("goto", url)
 
+    def active_page(self) -> Any | None:
+        if self._context is None:
+            return None
+        try:
+            pages = list(self._context.pages)
+            if pages:
+                return pages[-1]
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    @staticmethod
+    def snapshot_text_has_dialog(snapshot: str) -> bool:
+        return bool(_SNAPSHOT_DIALOG_LINE.search(str(snapshot or "")))
+
+    def dom_modal_visible(self) -> bool:
+        """True when Ant Design modal wrap or [role=dialog] is visible (DOM ground truth)."""
+        page = self.active_page()
+        if page is None:
+            return False
+        try:
+            return bool(
+                page.evaluate(
+                    """() => {
+                      const visible = (el) => {
+                        if (!el) return false;
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden') return false;
+                        const op = parseFloat(st.opacity || '1');
+                        if (Number.isFinite(op) && op < 0.02) return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                      };
+                      const wraps = document.querySelectorAll('.ant-modal-wrap');
+                      for (const wrap of wraps) {
+                        if (visible(wrap)) return true;
+                      }
+                      const dialogs = document.querySelectorAll('[role="dialog"]');
+                      for (const dlg of dialogs) {
+                        if (visible(dlg)) return true;
+                      }
+                      return false;
+                    }"""
+                )
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("dom_modal_visible failed", exc_info=True)
+            return False
+
+    def dom_dialog_control_candidates(self) -> list[dict[str, str]]:
+        """Named buttons/inputs inside the topmost visible dialog (for explore nudges)."""
+        page = self.active_page()
+        if page is None:
+            return []
+        try:
+            raw = page.evaluate(
+                """() => {
+                  const visible = (el) => {
+                    if (!el) return false;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden') return false;
+                    return true;
+                  };
+                  let root = null;
+                  const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
+                  if (dialogs.length) root = dialogs[dialogs.length - 1];
+                  if (!root) {
+                    const wrap = [...document.querySelectorAll('.ant-modal-wrap')].filter(visible).pop();
+                    if (wrap) root = wrap.querySelector('.ant-modal') || wrap;
+                  }
+                  if (!root) return [];
+                  const out = [];
+                  const pushBtn = (el) => {
+                    if (!(el instanceof HTMLElement) || !visible(el)) return;
+                    const name = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
+                    if (!name) return;
+                    out.push({ role: 'button', name });
+                  };
+                  root.querySelectorAll('button, [role="button"]').forEach(pushBtn);
+                  const inputs = root.querySelectorAll('input:not([type="hidden"]), textarea');
+                  for (const el of inputs) {
+                    if (!visible(el)) continue;
+                    let label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+                    if (el.id) {
+                      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                      if (lab) label = (lab.innerText || '').trim() || label;
+                    }
+                    if (!label) {
+                      const wrap = el.closest('.ant-form-item, [class*="form-item"]');
+                      const lab = wrap && wrap.querySelector('label');
+                      if (lab) label = (lab.innerText || '').trim();
+                    }
+                    const ariaRaw = el.getAttribute('aria-label') || '';
+                    label = String(label || '').replace(/^\\s*[＊*]\\s*/, '').trim();
+                    const role = el.tagName.toLowerCase() === 'textarea' ? 'textbox' : 'textbox';
+                    const domId = el.id || '';
+                    const ph = el.getAttribute('placeholder') || '';
+                    if (label || domId) {
+                      out.push({
+                        role,
+                        name: label || ph || domId,
+                        dom_id: domId,
+                        placeholder: ph,
+                        accessible_name: ariaRaw || label,
+                      });
+                    }
+                  }
+                  return out.slice(0, 16);
+                }"""
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("dom_dialog_control_candidates failed", exc_info=True)
+            return []
+        if not isinstance(raw, list):
+            return []
+        rows: list[dict[str, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower() or "button"
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            row = {"role": role, "name": name}
+            dom_id = str(item.get("dom_id") or "").strip()
+            if dom_id:
+                row["dom_id"] = dom_id
+            ph = str(item.get("placeholder") or "").strip()
+            if ph:
+                row["placeholder"] = ph
+            acc = str(item.get("accessible_name") or "").strip()
+            if acc:
+                row["accessible_name"] = acc
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def role_name_candidates(name: str) -> list[str]:
+        """Ant Design required fields often expose accessible name as «* 名称»."""
+        raw = str(name or "").strip()
+        if not raw:
+            return []
+        stripped = re.sub(r"^[\s*＊]+", "", raw).strip()
+        out: list[str] = []
+        for cand in (raw, stripped, f"* {stripped}" if stripped else "", f"＊ {stripped}" if stripped else ""):
+            c = cand.strip()
+            if c and c not in out:
+                out.append(c)
+        return out
+
+    def _dialog_scope(self, page: Any) -> Any:
+        try:
+            dialog = page.get_by_role("dialog")
+            count = dialog.count()
+            if count > 0:
+                last = dialog.nth(count - 1)
+                if last.is_visible():
+                    return last
+        except Exception:  # noqa: BLE001
+            pass
+        return page
+
+    def stabilize_modal(self, *, wait_ms: int = 300) -> None:
+        page = self.active_page()
+        if page is None:
+            return
+        try:
+            page.wait_for_timeout(int(wait_ms))
+            dialog = page.get_by_role("dialog")
+            if dialog.count() > 0:
+                dialog.nth(dialog.count() - 1).wait_for(state="visible", timeout=5000)
+        except Exception:  # noqa: BLE001
+            log.debug("stabilize_modal skipped", exc_info=True)
+
+    def _resolve_unique_locator(
+        self,
+        root: Any,
+        *,
+        decision: dict[str, Any],
+        target: str,
+    ) -> tuple[Any | None, str]:
+        """Resolve a unique Playwright locator + durable selector hint."""
+        from app.services.ui_automation.ui_runner import resolve_page_locator
+
+        blob = str(target or "").strip()
+        role0 = str(decision.get("role") or "").strip().lower()
+        if role0 == "input":
+            role0 = "textbox"
+        name0 = str(decision.get("name") or "").strip()
+        placeholder0 = str(decision.get("placeholder") or "").strip()
+
+        if blob.startswith("label="):
+            label = blob.split("=", 1)[1].strip().strip("\"'")
+            decision.setdefault("name", label)
+            blob = f"label={label}"
+        elif blob.startswith("placeholder="):
+            ph = blob.split("=", 1)[1].strip().strip("\"'")
+            decision.setdefault("placeholder", ph)
+            blob = ph if not blob else blob
+
+        attempts: list[str] = []
+        if blob:
+            attempts.append(blob)
+        if placeholder0 and f"placeholder={placeholder0}" not in attempts:
+            attempts.append(f"placeholder={placeholder0}")
+        if role0 and name0:
+            attempts.append(f"role={role0}[name=\"{name0}\"]")
+        if role0 and name0:
+            for cand in self.role_name_candidates(name0):
+                attempts.append(f"role={role0}[name=\"{cand}\"]")
+
+        seen: set[str] = set()
+        for sel in attempts:
+            if not sel or sel in seen:
+                continue
+            seen.add(sel)
+            try:
+                loc = resolve_page_locator(root, sel)
+                if loc.count() == 1:
+                    return loc, sel
+            except Exception:  # noqa: BLE001
+                continue
+
+        if role0 and name0:
+            for cand in self.role_name_candidates(name0):
+                try:
+                    scoped = root.get_by_role(role0, name=cand, exact=True)
+                    if scoped.count() == 1:
+                        decision["role"] = role0
+                        decision["name"] = cand
+                        return scoped, f"role={role0}[name=\"{cand}\"]"
+                    scoped = root.get_by_role(role0, name=cand)
+                    if scoped.count() == 1:
+                        decision["role"] = role0
+                        decision["name"] = cand
+                        return scoped, f"role={role0}[name=\"{cand}\"]"
+                except Exception:  # noqa: BLE001
+                    continue
+        return None, ""
+
+    def cdp_fill(
+        self,
+        decision: dict[str, Any],
+        target: str,
+        text: str,
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bool, str]:
+        page = self.active_page()
+        if page is None:
+            return False, ""
+        ms = int(timeout_ms or self.timeout_ms or 15000)
+        root = self._dialog_scope(page)
+        loc, hint = self._resolve_unique_locator(root, decision=decision, target=target)
+        if loc is None:
+            return False, ""
+        try:
+            loc.first.wait_for(state="visible", timeout=ms)
+            loc.first.fill(str(text or ""), timeout=ms)
+        except Exception as ex:  # noqa: BLE001
+            log.debug("cdp_fill failed: %s", ex)
+            return False, ""
+        locator_expr = self._locator_expr_from_decision(decision, hint)
+        return True, locator_expr
+
+    def cdp_click(
+        self,
+        decision: dict[str, Any],
+        target: str,
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bool, str]:
+        page = self.active_page()
+        if page is None:
+            return False, ""
+        ms = int(timeout_ms or self.timeout_ms or 15000)
+        root = self._dialog_scope(page)
+        loc, hint = self._resolve_unique_locator(root, decision=decision, target=target)
+        if loc is None:
+            return False, ""
+        try:
+            loc.first.wait_for(state="visible", timeout=ms)
+            loc.first.click(timeout=ms)
+        except Exception as ex:  # noqa: BLE001
+            log.debug("cdp_click failed: %s", ex)
+            return False, ""
+        return True, self._locator_expr_from_decision(decision, hint)
+
+    def cdp_wait_for(
+        self,
+        decision: dict[str, Any],
+        *,
+        timeout_ms: int | None = None,
+    ) -> bool:
+        page = self.active_page()
+        if page is None:
+            return False
+        ms = int(timeout_ms or self.timeout_ms or 15000)
+        sel = str(decision.get("selector") or "").strip()
+        state = str(decision.get("assert") or decision.get("value") or "visible").strip().lower()
+        try:
+            if state in ("networkidle", "load", "domcontentloaded"):
+                page.wait_for_load_state(state, timeout=ms)
+                return True
+            if state == "url":
+                expect = str(decision.get("value") or "")
+                page.wait_for_url(f"**{expect}**", timeout=ms)
+                return True
+            if not sel:
+                self.stabilize_modal()
+                return True
+            root = self._dialog_scope(page)
+            from app.services.ui_automation.ui_runner import resolve_page_locator
+
+            loc = resolve_page_locator(root, sel)
+            loc.first.wait_for(
+                state="hidden" if state == "hidden" else "visible",
+                timeout=ms,
+            )
+            return True
+        except Exception as ex:  # noqa: BLE001
+            log.debug("cdp_wait_for failed: %s", ex)
+            return False
+
+    @staticmethod
+    def _locator_expr_from_decision(decision: dict[str, Any], hint: str) -> str:
+        import json as _json
+
+        role = str(decision.get("role") or "").strip()
+        name = str(decision.get("name") or "").strip()
+        placeholder = str(decision.get("placeholder") or "").strip()
+        if role and name:
+            return (
+                f"page.getByRole({_json.dumps(role, ensure_ascii=False)}, "
+                f"{{ name: {_json.dumps(name, ensure_ascii=False)} }})"
+            )
+        if placeholder:
+            return f"page.getByPlaceholder({_json.dumps(placeholder, ensure_ascii=False)})"
+        hint = str(hint or "").strip()
+        if hint.startswith("#") or hint.startswith("."):
+            return f"page.locator({_json.dumps(hint, ensure_ascii=False)})"
+        if hint.startswith("role="):
+            return f"page.locator({_json.dumps(hint, ensure_ascii=False)})"
+        return ""
+
     def snapshot(self, *, depth: int | None = 8) -> str:
         parts = ["snapshot"]
         if depth is not None:
             parts.append(f"--depth={int(depth)}")
         return self.run(*parts)
+
+    def snapshot_for_explore(
+        self,
+        *,
+        depth: int = 8,
+        retry_depth: int = 16,
+        stabilize_modal: bool = False,
+    ) -> str:
+        """Accessibility snapshot; deepen or annotate when DOM shows a modal but a11y lacks dialog."""
+        if stabilize_modal and self.dom_modal_visible():
+            self.stabilize_modal()
+            snap = self.snapshot(depth=retry_depth)
+            if self.snapshot_text_has_dialog(snap):
+                return snap
+        else:
+            snap = self.snapshot(depth=depth)
+        if not self.dom_modal_visible():
+            return snap
+        if self.snapshot_text_has_dialog(snap):
+            return snap
+        deeper = self.snapshot(depth=retry_depth)
+        if self.snapshot_text_has_dialog(deeper):
+            return deeper
+        appendix = self._dom_dialog_snapshot_appendix()
+        if appendix:
+            return f"{snap.rstrip()}\n{appendix}"
+        return snap
+
+    def _dom_dialog_snapshot_appendix(self) -> str:
+        """Synthetic dialog block so explore parsers scope candidates (refs are not actionable)."""
+        rows = self.dom_dialog_control_candidates()
+        if not rows:
+            return ""
+        lines = ['- dialog "（DOM 可见弹窗）"']
+        for i, row in enumerate(rows):
+            role = row.get("role") or "button"
+            name = row.get("name") or ""
+            if not name:
+                continue
+            dom_id = str(row.get("dom_id") or "").strip()
+            suffix = f" 建议selector=#{dom_id}" if dom_id else ""
+            lines.append(f'  - {role} "{name}" [ref=dom{i + 1}]{suffix}')
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def screenshot(self) -> bytes:
         """PNG bytes of the current page. Prefer live CDP context; else playwright-cli."""

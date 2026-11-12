@@ -80,6 +80,9 @@ def skeletonize_matrix_row(row: dict[str, Any]) -> dict[str, Any]:
     out["steps"] = _skeleton_steps_for_row(start=start, expected=expected)
     out["ready"] = False
     out["has_assert"] = any(_str(s.get("action")).startswith("assert") for s in out["steps"])
+    action = _str(out.get("business_action"))
+    if action:
+        out["business_action"] = action
     return out
 
 
@@ -114,6 +117,241 @@ def matrix_from_checklist(
         default_start=start_path or "/",
     )
     return [skeletonize_matrix_row(row)] if row else []
+
+
+def _parse_test_data_blob(test_data: str) -> dict[str, Any]:
+    text = _str(test_data)
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            return data if isinstance(data, dict) else {}
+        except json.JSONDecodeError:
+            pass
+    out: dict[str, Any] = {}
+    for line in re.split(r"[\n;；]+", text):
+        part = line.strip()
+        if ":" in part or "：" in part:
+            chunks = re.split(r"[:：]", part, maxsplit=1)
+            if len(chunks) != 2:
+                continue
+            key, val = chunks[0], chunks[1]
+            key = _slug_token(key)
+            val = _str(val)
+            if key and val:
+                out[key] = val
+    return out
+
+
+def _slug_token(text: str) -> str:
+    t = re.sub(r"\s+", "_", _str(text).lower())
+    t = re.sub(r"[^\w]+", "_", t).strip("_")
+    return t[:48] or "field"
+
+
+def infer_business_action(name: str) -> str:
+    """Rough CRUD/nav label for explore constraints."""
+    blob = _str(name)
+    if not blob:
+        return "nav"
+    if re.search(r"删除|remove|delete", blob, re.I):
+        return "delete"
+    if re.search(r"编辑|修改|更新|edit|update", blob, re.I):
+        return "edit"
+    if re.search(r"查询|列表|检索|搜索|可见|query|list|search", blob, re.I):
+        return "query"
+    if re.search(r"新增|新建|创建|添加|create|add", blob, re.I):
+        return "create"
+    if re.search(r"登录|login|sign\s*in", blob, re.I):
+        return "nav"
+    return "nav"
+
+
+def _checklist_case_id(name: str, index: int) -> str:
+    slug = _slug_token(name)
+    if not slug or slug == "field":
+        return f"uc_{index + 1:03d}"
+    return slug[:56]
+
+
+def expected_for_matrix_item(
+    *,
+    name: str,
+    business_action: str,
+    test_data: str = "",
+) -> str:
+    data = _parse_test_data_blob(test_data)
+    if business_action == "edit":
+        for key in ("requirement_title_edited", "title_edited", "edited_title"):
+            if data.get(key):
+                return _str(data[key])
+    if business_action in ("create", "query"):
+        for key in (
+            "requirement_title",
+            "title",
+            "requirement_name",
+            "name",
+        ):
+            if data.get(key):
+                return _str(data[key])
+    if business_action == "delete":
+        for key in ("requirement_title", "title", "requirement_title_edited"):
+            if data.get(key):
+                return _str(data[key])
+    if re.search(r"项目", name) and data.get("project_name"):
+        return _str(data["project_name"])
+    short = _norm_ws(name)
+    return short[:120] if short else "关键业务结果可见"
+
+
+def matrix_from_sequential_checklist(
+    *,
+    goal: str,
+    start_path: str,
+    checklist: list[str],
+    case_name: str | None = None,
+    test_data: str = "",
+) -> list[dict[str, Any]]:
+    """One matrix row per checklist item for sequential LangGraph explore."""
+    items = [_str(x) for x in (checklist or []) if _str(x)]
+    if len(items) < 2:
+        return []
+    start = start_path or "/"
+    rows: list[dict[str, Any]] = []
+    for index, name in enumerate(items):
+        action = infer_business_action(name)
+        cid = _checklist_case_id(name, index)
+        expected = expected_for_matrix_item(
+            name=name,
+            business_action=action,
+            test_data=test_data,
+        )
+        row = normalize_matrix_row(
+            {
+                "id": cid,
+                "name": name,
+                "start_url": start if index == 0 else start,
+                "preconditions": (
+                    "已登录并处在业务页面"
+                    if index > 0
+                    else "已配置环境与账号（如需）"
+                ),
+                "steps": [],
+                "data": _str(test_data)[:500],
+                "expected": expected,
+                "business_action": action,
+            },
+            index=index + 1,
+            default_start=start,
+        )
+        if row:
+            rows.append(skeletonize_matrix_row(row))
+    return rows[:30]
+
+
+def split_oversized_checklist(checklist: list[str]) -> list[str]:
+    """Split merged checklist lines so each maps to one matrix row (根治：一检查点一用例)."""
+    out: list[str] = []
+    split_re = re.compile(r"[→\->]+|然后|接着|再然后")
+    dual_re = re.compile(r"(创建|新建).*(项目).*(需求|文档)", re.I)
+    for raw in checklist or []:
+        text = _str(raw)
+        if not text:
+            continue
+        parts = [p.strip() for p in split_re.split(text) if len(_str(p)) >= 4]
+        if len(parts) > 1:
+            out.extend(parts[:12])
+            continue
+        if dual_re.search(text):
+            for sep in ("并", "和", "，再", "后再", "；"):
+                if sep in text:
+                    chunks = [c.strip(" ，,.") for c in text.split(sep) if len(c.strip()) >= 4]
+                    if len(chunks) >= 2:
+                        out.extend(chunks[:8])
+                        break
+            else:
+                out.append(text)
+            continue
+        out.append(text)
+    return out[:24]
+
+
+def expand_checklist_for_crud(
+    *,
+    goal: str,
+    prompt: str,
+    checklist: list[str],
+) -> list[str]:
+    """Ensure multiple checklist rows when user asked for CRUD but planner merged lines."""
+    items = split_oversized_checklist(checklist)
+    required = test_design_actions(prompt=prompt, goal=goal, checklist=items)
+    if len(required) < 2:
+        return items
+    if len(items) >= 2:
+        return items
+    blob = " ".join(items)
+    for label in required:
+        if label not in blob and not any(label in _str(x) for x in items):
+            items.append(f"{label}业务验收点")
+    return items
+
+
+def case_done_allowed(
+    plan: dict[str, Any],
+    snapshot: str,
+    trace: list[dict[str, Any]],
+    case_id: str,
+) -> tuple[bool, str]:
+    """Done gate: active_case.expected must appear in snapshot or recent case trace."""
+    active = plan.get("_active_case") if isinstance(plan.get("_active_case"), dict) else {}
+    exp = _str(active.get("expected"))
+    if not exp or len(exp) < 2 or len(exp) > 120:
+        return True, ""
+    snap = snapshot or ""
+    if exp in snap or _norm_ws(exp) in snap:
+        return True, ""
+    for item in reversed(trace[-30:]):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("case_id") or "").strip() not in ("", case_id):
+            continue
+        if str(item.get("action") or "") in ("assert_text", "assert_visible"):
+            blob = str(item.get("value") or item.get("assert") or "")
+            if exp in blob or blob in exp:
+                return True, ""
+        observe = item.get("observe") if isinstance(item.get("observe"), dict) else {}
+        for text in observe.get("new_text") or []:
+            if exp in str(text):
+                return True, ""
+    return False, f"用例尚未达到预期「{exp[:60]}」，请先 assert 或完成操作后再 done"
+
+
+def apply_sequential_explore_matrix(plan: dict[str, Any]) -> dict[str, Any]:
+    """Build skeleton matrix from checklist; enable per-case explore."""
+    out = dict(plan)
+    raw_list = out.get("checklist") if isinstance(out.get("checklist"), list) else []
+    user_prompt = _str(out.get("user_prompt"))
+    goal = _str(out.get("goal"))
+    checklist = expand_checklist_for_crud(
+        goal=goal,
+        prompt=user_prompt or goal,
+        checklist=[_str(x) for x in raw_list],
+    )
+    out["checklist"] = checklist
+    matrix = matrix_from_sequential_checklist(
+        goal=goal,
+        start_path=_str(out.get("start_path")) or "/",
+        checklist=checklist,
+        case_name=_str(out.get("case_name")) or None,
+        test_data=_str(out.get("test_data")),
+    )
+    if not matrix:
+        return out
+    out["matrix"] = matrix
+    out["_sequential_matrix"] = True
+    out["case_scripts"] = []
+    return out
 
 
 _MATRIX_ACTIONS = ("goto", "fill", "click", "press", "assert_text", "assert_url", "assert_visible")
@@ -236,7 +474,7 @@ def normalize_matrix_row(raw: Any, *, index: int, default_start: str = "/") -> d
         s.get("ready") or s.get("action", "").startswith("assert") or s.get("action") == "goto"
         for s in steps
     )
-    return {
+    row_out: dict[str, Any] = {
         "id": cid,
         "name": name,
         "start_url": start,
@@ -246,6 +484,10 @@ def normalize_matrix_row(raw: Any, *, index: int, default_start: str = "/") -> d
         "expected": expected,
         "ready": ready,
     }
+    biz = _str(raw.get("business_action"))
+    if biz:
+        row_out["business_action"] = biz
+    return row_out
 
 
 def normalize_matrix(
@@ -491,6 +733,14 @@ def build_explore_report(
             "note": "位数/字符集/失败文案以实际页面为准；生成代码时用 aiQuery 读图 + Playwright fill",
         }
 
+    page_knowledge = plan.get("page_knowledge") if isinstance(plan.get("page_knowledge"), dict) else None
+    pk_summary = (
+        page_knowledge.get("summary")
+        if isinstance(page_knowledge, dict) and isinstance(page_knowledge.get("summary"), dict)
+        else {}
+    )
+    recon_warnings = plan.get("_recon_warnings") if isinstance(plan.get("_recon_warnings"), list) else []
+
     return {
         "case_name": _str(plan.get("case_name")) or (matrix[0].get("name") if matrix else "UI 探索"),
         "goal": _str(plan.get("goal")),
@@ -504,10 +754,14 @@ def build_explore_report(
         "blockers": [],
         "testid_suggestions": [],
         "has_script": bool((script or "").strip()),
+        "page_knowledge": page_knowledge,
+        "recon_warnings": recon_warnings,
         "summary": {
             "total_steps": len(report_steps),
             "playwright_steps": sum(1 for s in report_steps if s.get("driver") == "playwright"),
             "midscene_steps": len(midscene_items),
+            "pages_visited": int(pk_summary.get("pages_visited") or 0),
+            "recon_controls": int(pk_summary.get("control_count") or 0),
         },
     }
 
@@ -1476,6 +1730,64 @@ _CRUD_DESIGN_ACTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("删除", ("删除", "移除")),
 )
 
+MODAL_FRAGMENT_CASE_BAN = (
+    "禁止把下列模式拆成独立用例（除非用户明确要求 UI 交互测试）："
+    "仅打开/关闭/取消/再打开某弹窗、Esc 关遮罩、重复点同一「新建」入口、弹窗往返。"
+)
+
+_MODAL_FRAGMENT_CASE_NAME = re.compile(
+    r"取消.*(?:重新)?打开|再打开.*弹窗|打开.*关闭|关闭.*再打开|"
+    r"弹窗.*往返|往返.*弹窗|重复点.*新建|Esc.*遮罩|关.*遮罩后",
+    re.I,
+)
+
+
+def test_design_actions(
+    *,
+    prompt: str,
+    goal: str,
+    checklist: list[str] | None,
+) -> list[str]:
+    """Business actions explicitly requested (public alias for expand/design)."""
+    return _test_design_actions(prompt=prompt, goal=goal, checklist=checklist)
+
+
+def case_name_is_modal_fragment(name: str) -> bool:
+    text = _str(name)
+    if not text:
+        return False
+    if _MODAL_FRAGMENT_CASE_NAME.search(text):
+        return True
+    if re.search(r"弹窗", text) and re.search(r"打开|关闭|取消", text) and not re.search(
+        r"提交|保存|创建成功|新增.*文档|填写",
+        text,
+    ):
+        return True
+    return False
+
+
+def filter_modal_fragment_matrix(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    return [r for r in rows if isinstance(r, dict) and not case_name_is_modal_fragment(_str(r.get("name")))]
+
+
+def matrix_missing_crud_actions(
+    rows: list[dict[str, Any]] | None,
+    design_actions: list[str] | None,
+) -> list[str]:
+    """CRUD labels from intent that do not appear in any case name."""
+    if not design_actions:
+        return []
+    missing: list[str] = []
+    for action in design_actions:
+        label = _str(action)
+        if not label:
+            continue
+        if not any(label in _str(r.get("name")) for r in (rows or []) if isinstance(r, dict)):
+            missing.append(label)
+    return missing
+
 
 def _test_design_actions(
     *,
@@ -1550,6 +1862,8 @@ def expand_cases_from_test_design(
                         "4) fields 为空时仍须按业务动作拆分，不能退化成一个超长端到端用例；"
                         "5) 每条用例须可独立理解；索引必须来自输入；不要臆造未出现的控件；"
                         "6) 登录相关操作归到主路径前缀即可，不要单独拆成「仅登录」以外的空用例。"
+                        f"7) {MODAL_FRAGMENT_CASE_BAN}"
+                        "8) 未在 trace 中出现的 CRUD 动作禁止编造步骤；不要输出只有 name 的空占位用例。"
                     ),
                 },
                 {

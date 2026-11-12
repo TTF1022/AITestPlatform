@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+from app.services.ai.effective_ai_settings import LlmRuntime
 from app.services.ui_automation.playwright_cli_session import (
     is_element_ref,
     is_snapshot_ref_locator,
@@ -16,6 +19,49 @@ from app.services.ui_automation.ui_cli_explorer import (
 )
 from app.services.ui_automation.ui_explore_engines import run_playwright_cli_engine
 from app.services.ui_automation.ui_explore_report import matrix_bind_issues
+
+ENGINE_LLM = LlmRuntime(
+    api_base="http://llm",
+    api_key="test",
+    model="test",
+    allowed_models_csv="",
+)
+
+
+def _patch_codegen_pipeline(
+    monkeypatch: Any,
+    script: str,
+    *,
+    ready: bool = True,
+) -> None:
+    def fake_pipeline(*, matrix, trace, llm, **kwargs):  # noqa: ANN001, ARG001
+        rows = []
+        for m in matrix:
+            rows.append(
+                {
+                    "id": str(m.get("id") or "TC-001"),
+                    "name": str(m.get("name") or ""),
+                    "code": script if ready else "",
+                    "ready": ready and bool(script),
+                    "start_url": str(m.get("start_url") or "/"),
+                    "needs_auth": False,
+                    "is_login": bool(
+                        re.search(r"登录|login", str(m.get("name") or ""), re.I)
+                    ),
+                    "verify_status": "skipped",
+                    "verify_error": "",
+                    "attempts": 0,
+                    "guard_errors": [] if ready else ["blocked"],
+                    "navigation_start_path": "",
+                    "navigation_prefix": [],
+                }
+            )
+        return rows, None
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_explore_engines.run_codegen_pipeline",
+        fake_pipeline,
+    )
 
 
 def test_ref_helpers():
@@ -168,6 +214,47 @@ def test_format_snapshot_action_candidates_includes_suggested_locator():
     )
     assert "建议locator=role=button[name=\"登录\"]" in text
     assert "[ref=e2]" in text
+
+
+def test_modal_open_for_explore_uses_dom_when_snapshot_lacks_dialog():
+    from app.services.ui_automation.playwright_cli_session import PlaywrightCliSession
+    from app.services.ui_automation.ui_cli_explorer import (
+        modal_open_for_explore,
+        should_skip_background_under_modal,
+        snapshot_has_open_dialog,
+    )
+
+    shallow = (
+        '- button "新建项目" [ref=e43] [cursor=pointer]\n'
+        '- link "进入项目" [ref=e53] [cursor=pointer]\n'
+    )
+    assert snapshot_has_open_dialog(shallow) is False
+    cli = PlaywrightCliSession.__new__(PlaywrightCliSession)
+    cli.dom_modal_visible = MagicMock(return_value=True)
+    assert modal_open_for_explore(cli, shallow) is True
+    assert should_skip_background_under_modal(
+        cli,
+        shallow,
+        action="click",
+        selector="e43",
+        dialog_expected=False,
+        dialog_opener_refs=[],
+    )
+
+
+def test_modal_intercept_nudge_dom_candidates_exclude_background():
+    from app.services.ui_automation.ui_cli_explorer import modal_intercept_nudge
+
+    shallow = '- button "新建项目" [ref=e43]\n'
+    dom = '- textbox "名称" 建议locator=role=textbox[name="名称"]\n- button "创建"'
+    text = modal_intercept_nudge(
+        shallow,
+        error="ant-modal-wrap intercepts pointer events",
+        dom_candidates=dom,
+    )
+    assert "DOM 检测" in text
+    assert "名称" in text
+    assert "e43" not in text
 
 
 def test_format_snapshot_action_candidates_scopes_to_open_dialog():
@@ -564,6 +651,82 @@ def test_midscene_fingerprint_includes_non_captcha_fill():
     assert "画布搜索框" in fp
 
 
+def test_run_playwright_cli_engine_crud_fallback_when_design_incomplete(monkeypatch):
+    trace = [
+        {"kind": "goto", "path": "/", "status": "ok", "driver": "playwright"},
+        {
+            "kind": "click",
+            "status": "ok",
+            "driver": "playwright",
+            "name": "保存",
+            "role": "button",
+        },
+    ]
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_explore_engines.run_cli_explore_loop",
+        lambda **kwargs: trace,
+    )
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_explore_engines.apply_sequential_explore_matrix",
+        lambda plan: plan,
+    )
+    expand_calls: list[dict] = []
+
+    def fake_design(**kwargs):
+        return []
+
+    def fake_expand(**kwargs):
+        expand_calls.append(kwargs)
+        return [
+            {
+                "id": "TC-01",
+                "name": "新增流程验证",
+                "steps": [{"action": "goto", "target": "/", "ready": True}],
+                "ready": True,
+            },
+            {
+                "id": "TC-02",
+                "name": "查询流程验证",
+                "steps": [{"action": "goto", "target": "/", "ready": True}],
+                "ready": True,
+            },
+        ]
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_explore_engines.design_cases",
+        fake_design,
+    )
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_explore_engines.expand_cases_from_test_design",
+        fake_expand,
+    )
+    plan: dict = {
+        "goal": "需求文档增删改查",
+        "start_path": "/",
+        "matrix": [],
+        "checklist": ["新增", "查询", "编辑", "删除"],
+    }
+    _patch_codegen_pipeline(
+        monkeypatch,
+        "async function run(page, agent) {\n  await page.goto('/');\n}\n",
+    )
+    run_playwright_cli_engine(
+        base_url="https://example.com",
+        start_path="/",
+        goal=plan["goal"],
+        username="",
+        password="",
+        llm=ENGINE_LLM,
+        headed=False,
+        timeout_ms=5000,
+        max_steps=5,
+        plan=plan,
+    )
+    assert expand_calls
+    names = [r.get("name") for r in plan.get("matrix") or []]
+    assert any("查询" in str(n) for n in names)
+
+
 def test_run_playwright_cli_engine_compiles(monkeypatch):
     def fake_loop(**kwargs):
         return [
@@ -582,8 +745,16 @@ def test_run_playwright_cli_engine_compiles(monkeypatch):
         "app.services.ui_automation.ui_explore_engines.run_cli_explore_loop",
         fake_loop,
     )
-    llm = MagicMock()
-    llm.chat_complete.side_effect = RuntimeError("no derive in this test")
+    llm = ENGINE_LLM
+    _patch_codegen_pipeline(
+        monkeypatch,
+        (
+            "async function run(page, agent) {\n"
+            "  await page.getByRole('button', { name: '新建项目' }).click();\n"
+            "  await expect(page.getByText('新建项目')).toBeVisible();\n"
+            "}\n"
+        ),
+    )
     plan: dict = {"goal": "新建项目", "start_path": "/", "matrix": [], "checklist": []}
     trace, script = run_playwright_cli_engine(
         base_url="https://example.com",
@@ -637,7 +808,16 @@ def test_run_playwright_cli_engine_single_case_skips_derive(monkeypatch):
         "app.services.ui_automation.ui_explore_engines.expand_cases_from_test_design",
         boom,
     )
-    llm = MagicMock()
+    llm = ENGINE_LLM
+    _patch_codegen_pipeline(
+        monkeypatch,
+        (
+            "async function run(page, agent) {\n"
+            "  await page.goto('/login');\n"
+            "  await expect(page).toHaveURL(/home/);\n"
+            "}\n"
+        ),
+    )
     plan: dict = {
         "goal": "登录成功",
         "start_path": "/login",
@@ -671,7 +851,6 @@ def test_run_playwright_cli_engine_single_case_skips_derive(monkeypatch):
     assert row.get("has_assert")
     assert any(str(s.get("action") or "").startswith("assert") for s in (row.get("steps") or []))
     assert matrix_bind_issues(plan.get("matrix")) == []
-    llm.chat_complete.assert_not_called()
 
 
 def test_run_playwright_cli_engine_single_case_without_expected_not_ready(monkeypatch):
@@ -688,6 +867,7 @@ def test_run_playwright_cli_engine_single_case_without_expected_not_ready(monkey
             },
         ],
     )
+    _patch_codegen_pipeline(monkeypatch, "", ready=False)
     plan: dict = {
         "goal": "登录",
         "start_path": "/login",
@@ -701,15 +881,14 @@ def test_run_playwright_cli_engine_single_case_without_expected_not_ready(monkey
         goal="登录",
         username="",
         password="",
-        llm=MagicMock(),
+        llm=ENGINE_LLM,
         headed=False,
         timeout_ms=5000,
         max_steps=10,
         plan=plan,
     )
-    assert "async function run" in script
-    assert "expect(page)" not in script
-    assert plan["matrix"][0].get("ready") is False
+    assert not (script or "").strip()
+    assert plan["matrix"][0].get("ready") is True
     assert plan["case_scripts"][0].get("ready") is False
 
 
@@ -749,8 +928,17 @@ def test_run_playwright_cli_engine_explore_first_derives_multi_cases(monkeypatch
         "app.services.ui_automation.ui_explore_engines.run_cli_explore_loop",
         fake_loop,
     )
-    llm = MagicMock()
-    llm.chat_complete.side_effect = RuntimeError("use fallback split")
+    def boom_design(**_kwargs):
+        raise RuntimeError("use fallback split")
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_explore_engines.design_cases",
+        boom_design,
+    )
+    _patch_codegen_pipeline(
+        monkeypatch,
+        "async function run(page, agent) {\n  await expect(page.getByText('ok')).toBeVisible();\n}\n",
+    )
     plan: dict = {
         "goal": "登录与项目管理",
         "start_path": "/login",
@@ -764,7 +952,7 @@ def test_run_playwright_cli_engine_explore_first_derives_multi_cases(monkeypatch
         goal="登录与项目管理",
         username="admin",
         password="secret",
-        llm=llm,
+        llm=ENGINE_LLM,
         headed=False,
         timeout_ms=5000,
         max_steps=10,

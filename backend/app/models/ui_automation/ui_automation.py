@@ -150,6 +150,9 @@ class UiScenarioAgentSession(Base, TimestampMixin):
     saved_ui_case_id: Mapped[int | None] = mapped_column(
         ForeignKey("ui_cases.id", ondelete="SET NULL"), nullable=True
     )
+    saved_ui_suite_id: Mapped[int | None] = mapped_column(
+        ForeignKey("ui_suites.id", ondelete="SET NULL"), nullable=True
+    )
     run_id: Mapped[int | None] = mapped_column(ForeignKey("ui_runs.id", ondelete="SET NULL"), nullable=True)
 
 

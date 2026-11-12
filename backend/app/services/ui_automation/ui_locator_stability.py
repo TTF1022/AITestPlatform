@@ -119,7 +119,12 @@ def extract_step_locators(step: dict[str, Any] | None) -> list[str]:
     role = str(step.get("role") or "").strip()
     name = str(step.get("name") or "").strip()
     if role or name:
-        expr = _role_name_expr(role or "button", name) if name else _role_name_expr(role, "")
+        action = str(step.get("action") or step.get("kind") or "").lower()
+        is_fill = action in ("fill", "fill_captcha", "input")
+        use_role = role or ("textbox" if is_fill else "button")
+        if is_fill and use_role.lower() in ("button", "link"):
+            use_role = "textbox"
+        expr = _role_name_expr(use_role, name) if name else _role_name_expr(use_role, "")
         if expr:
             raws.append(expr)
     # label= shorthand sometimes stored in selector already

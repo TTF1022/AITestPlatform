@@ -1,11 +1,19 @@
+import json
+
 from app.services.ui_automation.ui_explore_report import (
     annotate_steps,
+    apply_sequential_explore_matrix,
     bind_trace_to_matrix,
     build_explore_report,
     count_test_design_fields,
     derive_matrix_from_explore,
     ensure_plan_matrix,
+    case_name_is_modal_fragment,
     expand_cases_from_test_design,
+    filter_modal_fragment_matrix,
+    infer_business_action,
+    matrix_from_sequential_checklist,
+    matrix_missing_crud_actions,
     hydrate_matrix_from_trace,
     infer_driver,
     matrix_bind_issues,
@@ -18,6 +26,12 @@ from app.services.ui_automation.ui_node_script import (
     matrix_to_node_script,
     script_has_assert,
 )
+
+
+def _assert_llm_codegen_pending(case: dict) -> None:
+    assert case.get("code") == ""
+    assert case.get("ready") is False
+    assert case.get("codegen_pending") is True
 
 
 def test_normalize_matrix_from_llm_rows():
@@ -93,6 +107,85 @@ def test_ensure_plan_matrix_allow_empty_for_explore_first():
         synthesize_if_empty=False,
     )
     assert plan["matrix"] == []
+
+
+def test_matrix_from_sequential_checklist_splits_crud():
+    rows = matrix_from_sequential_checklist(
+        goal="需求 CRUD",
+        start_path="/",
+        checklist=[
+            "创建项目并进入",
+            "新建需求文档",
+            "查询需求列表可见",
+            "编辑需求标题",
+            "删除需求",
+        ],
+        test_data='{"project_name":"P1","requirement_title":"R1","requirement_title_edited":"R1e"}',
+    )
+    assert len(rows) == 5
+    assert rows[2]["business_action"] == "query"
+    assert rows[1]["business_action"] == "create"
+    assert "R1" in str(rows[1].get("expected") or "")
+    assert rows[2]["id"] != rows[1]["id"]
+
+
+def test_apply_sequential_explore_matrix_sets_flag():
+    plan = apply_sequential_explore_matrix(
+        {
+            "goal": "g",
+            "start_path": "/",
+            "checklist": ["登录", "打开列表"],
+        }
+    )
+    assert plan.get("_sequential_matrix") is True
+    assert len(plan["matrix"]) == 2
+
+
+def test_hydrate_matrix_tags_per_case_id():
+    matrix = matrix_from_sequential_checklist(
+        goal="g",
+        start_path="/",
+        checklist=["新建需求", "查询列表"],
+        test_data="requirement_title: 样例",
+    )
+    trace = [
+        {"case_id": matrix[0]["id"], "kind": "click", "name": "新建需求", "status": "ok"},
+        {"case_id": matrix[0]["id"], "kind": "fill", "name": "标题", "value": "样例", "status": "ok"},
+        {"case_id": matrix[1]["id"], "kind": "click", "name": "需求管理", "status": "ok"},
+    ]
+    hydrated = hydrate_matrix_from_trace(matrix, trace)
+    assert len(hydrated) == 2
+    q_steps = hydrated[1].get("steps") or []
+    assert not any(
+        "新建" in str(s.get("name") or s.get("target") or "")
+        for s in q_steps
+        if str(s.get("action")) == "click"
+    )
+
+
+def test_infer_business_action():
+    assert infer_business_action("查询需求列表") == "query"
+    assert infer_business_action("新建需求") == "create"
+
+
+def test_split_oversized_checklist():
+    from app.services.ui_automation.ui_explore_report import (
+        case_done_allowed,
+        split_oversized_checklist,
+    )
+
+    parts = split_oversized_checklist(
+        ["创建项目并进入→新增需求文档", "查询列表"]
+    )
+    assert len(parts) >= 3
+    plan = {
+        "_active_case": {"id": "uc_001", "expected": "探索需求文档"},
+    }
+    ok, _ = case_done_allowed(plan, "页面 探索需求文档 列表", [], "uc_001")
+    assert ok
+    blocked, msg = case_done_allowed(plan, "无相关内容", [], "uc_001")
+    assert not blocked
+    assert "预期" in msg
 
 
 def test_infer_driver_playwright_vs_midscene():
@@ -273,16 +366,16 @@ def test_collapse_noisy_captcha_retry_trace_for_codegen():
         {"id": "TC-01", "name": "使用正确账号密码登录成功", "expected": "离开登录页", "start_url": "/login"}
     ]
     hydrated = hydrate_matrix_from_trace(matrix, trace)
-    code = matrix_to_case_scripts(hydrated, username="admin", password="admin123", start_path="/login")[0]["code"]
-    assert code.count('name: "登录"') == 1 or code.count("name: \"登录\"") == 1
-    assert "换一张" not in code
-    assert code.count(".click()") <= 2  # login only (+ maybe none)
-    assert 'name: "账号"' in code or "name: \"账号\"" in code
-    assert "env.username" in code
-    assert "env.password" in code
-    # Must not fill 账号 with env.password
-    assert 'name: "账号" }).fill(env.password)' not in code
-    assert 'name: "账号" }).fill(env.username)' in code or "env.username" in code
+    case0 = matrix_to_case_scripts(
+        hydrated, username="admin", password="admin123", start_path="/login"
+    )[0]
+    _assert_llm_codegen_pending(case0)
+    steps = hydrated[0].get("steps") or []
+    click_names = [str(s.get("name") or "") for s in steps if s.get("action") == "click"]
+    assert click_names.count("登录") <= 1
+    assert not any("换一张" in str(s.get("name") or "") for s in steps)
+    placeholders = [str(s.get("placeholder") or s.get("name") or "") for s in steps if s.get("action") == "fill"]
+    assert any("账号" in p for p in placeholders)
 
 
 def test_skeleton_then_hydrate_generates_case_scripts():
@@ -344,16 +437,17 @@ def test_skeleton_then_hydrate_generates_case_scripts():
     assert hydrated[0]["ready"] is True
     assert hydrated[1]["ready"] is True
     cases = matrix_to_case_scripts(hydrated, username="admin", password="secret", start_path="/login")
-    assert cases[0]["ready"] and "async function run" in (cases[0]["code"] or "")
-    assert script_has_assert(cases[0]["code"] or "")
-    assert cases[1]["ready"] and "async function run" in (cases[1]["code"] or "")
-    assert script_has_assert(cases[1]["code"] or "")
-    # Business case reuses storageState — no embedded login
-    assert "env.username" not in (cases[1]["code"] or "")
-    assert 'name: "登录"' not in (cases[1]["code"] or "")
-    assert "新建项目" in (cases[1]["code"] or "")
+    _assert_llm_codegen_pending(cases[0])
+    _assert_llm_codegen_pending(cases[1])
     assert cases[1].get("needs_auth") is True
-    assert "// auth:" in (cases[1]["code"] or "")
+    biz_step_names = [
+        str(s.get("name") or "")
+        for s in (hydrated[1].get("steps") or [])
+        if isinstance(s, dict)
+    ]
+    assert "新建项目" in biz_step_names
+    login_step_names = [str(s.get("name") or "") for s in (hydrated[0].get("steps") or [])]
+    assert "新建项目" not in login_step_names
 
 
 def test_hydrate_without_case_id_splits_at_login():
@@ -388,10 +482,11 @@ def test_hydrate_without_case_id_splits_at_login():
     assert hydrated[0]["ready"] is True
     assert hydrated[1]["ready"] is True
     cases = matrix_to_case_scripts(hydrated, username="admin", start_path="/login")
-    assert cases[0]["ready"] and cases[1]["ready"]
-    assert "项目管理" in (cases[1]["code"] or "")
-    assert "env.username" not in (cases[1]["code"] or "")
+    _assert_llm_codegen_pending(cases[0])
+    _assert_llm_codegen_pending(cases[1])
     assert cases[1].get("needs_auth") is True
+    biz_steps = hydrated[1].get("steps") or []
+    assert any("项目管理" in str(s.get("name") or "") for s in biz_steps)
 
 
 def test_derive_matrix_from_explore_fallback_splits_checklist():
@@ -440,12 +535,14 @@ def test_derive_matrix_from_explore_fallback_splits_checklist():
     assert "项目管理" in (rows[1].get("name") or "")
     assert all(r.get("ready") for r in rows)
     cases = matrix_to_case_scripts(rows, username="admin", password="x", start_path="/login")
-    assert sum(1 for c in cases if c.get("ready") and (c.get("code") or "").strip()) == 2
+    assert len(cases) == 2
     non_login = cases[1]
-    assert "env.username" not in (non_login["code"] or "")
+    _assert_llm_codegen_pending(non_login)
     assert non_login.get("needs_auth") is True
-    assert "// auth:" in (non_login["code"] or "")
-    assert "新建项目" in (non_login["code"] or "")
+    assert any(
+        "新建项目" in str(s.get("name") or "")
+        for s in (rows[1].get("steps") or [])
+    )
 
 
 def test_derive_matrix_from_explore_llm_step_indexes():
@@ -499,10 +596,12 @@ def test_derive_matrix_from_explore_llm_step_indexes():
     assert rows[0]["id"] == "TC-01" and rows[1]["id"] == "TC-02"
     assert rows[0]["ready"] and rows[1]["ready"]
     cases = matrix_to_case_scripts(rows, username="admin", start_path="/login")
-    assert cases[1]["ready"]
-    assert "项目管理" in (cases[1]["code"] or "")
-    assert "env.username" not in (cases[1]["code"] or "")
+    _assert_llm_codegen_pending(cases[1])
     assert cases[1].get("needs_auth") is True
+    assert any(
+        "项目管理" in str(s.get("name") or "")
+        for s in (rows[1].get("steps") or [])
+    )
 
 
 def test_derive_matrix_empty_checklist_still_splits():
@@ -661,8 +760,8 @@ def test_derive_matrix_no_login_button_uses_captcha_boundary():
     assert rows[0]["name"] == "登录成功"
     assert not any(r.get("id") == "UC-001" for r in rows)
     cases = matrix_to_case_scripts(rows, username="admin", password="x", start_path="/login")
-    ready = [c for c in cases if c.get("ready") and (c.get("code") or "").strip()]
-    assert len(ready) >= 2
+    pending = [c for c in cases if c.get("codegen_pending")]
+    assert len(pending) >= 2
 
 
 def test_derive_matrix_llm_single_crud_keeps_e2e():
@@ -844,11 +943,11 @@ def test_derive_matrix_login_ignores_reason_containing_login():
     )
     assert len(rows) == 2
     assert rows[0]["name"] == "登录成功"
-    login_code = matrix_to_case_scripts(rows, username="admin", password="x", start_path="/login")[0][
-        "code"
-    ]
-    assert "新建项目" not in (login_code or "")
-    assert "登录" in (login_code or "") or "账号" in (login_code or "")
+    login_case = matrix_to_case_scripts(rows, username="admin", password="x", start_path="/login")[0]
+    _assert_llm_codegen_pending(login_case)
+    login_blob = json.dumps(rows[0].get("steps") or [], ensure_ascii=False)
+    assert "新建项目" not in login_blob
+    assert "登录" in login_blob or "账号" in login_blob
     assert "新建项目" in (rows[1].get("name") or "") or any(
         (s.get("name") == "新建项目")
         for s in (rows[1].get("steps") or [])
@@ -1193,3 +1292,27 @@ def test_count_test_design_fields_reads_cli_locator_names():
         },
     ]
     assert count_test_design_fields(trace) == 2
+
+
+def test_case_name_is_modal_fragment():
+    assert case_name_is_modal_fragment("取消并重新打开新建项目弹窗") is True
+    assert case_name_is_modal_fragment("新增需求文档并在列表可见") is False
+
+
+def test_filter_modal_fragment_matrix():
+    rows = [
+        {"id": "TC-01", "name": "提交新增需求表单"},
+        {"id": "TC-02", "name": "返回项目管理并对新建项目弹窗做打开关闭往返"},
+    ]
+    out = filter_modal_fragment_matrix(rows)
+    assert len(out) == 1
+    assert out[0]["name"] == "提交新增需求表单"
+
+
+def test_matrix_missing_crud_actions():
+    rows = [{"name": "新增需求文档"}, {"name": "新增校验"}]
+    missing = matrix_missing_crud_actions(rows, ["新增", "查询", "编辑", "删除"])
+    assert "新增" not in missing
+    assert "查询" in missing
+    assert "编辑" in missing
+    assert "删除" in missing

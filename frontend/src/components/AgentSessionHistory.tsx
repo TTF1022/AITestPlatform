@@ -1,4 +1,4 @@
-import { DeleteOutlined, HistoryOutlined, PlusOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, HistoryOutlined, PlusOutlined } from '@ant-design/icons'
 import { Button, Popconfirm, Popover, Space, Tag, Tooltip, Typography } from 'antd'
 import { useState } from 'react'
 import { formatBeijing, parseApiDate } from '../utils/datetime'
@@ -21,6 +21,8 @@ type Props = {
   onNew: () => void
   onDelete: (id: number) => void
   showStatus?: boolean
+  onEdit?: (item: AgentSessionSummary) => void
+  canEdit?: (item: AgentSessionSummary) => boolean
 }
 
 function statusColor(status: string | undefined): string {
@@ -67,6 +69,8 @@ export default function AgentSessionHistory({
   onNew,
   onDelete,
   showStatus = true,
+  onEdit,
+  canEdit,
 }: Props) {
   const [open, setOpen] = useState(false)
 
@@ -87,6 +91,7 @@ export default function AgentSessionHistory({
         ) : (
           items.map((item) => {
             const active = item.id === activeId
+            const showEdit = Boolean(onEdit && (canEdit ? canEdit(item) : true))
             return (
               <div
                 key={item.id}
@@ -124,27 +129,45 @@ export default function AgentSessionHistory({
                     </Typography.Text>
                   </Space>
                 </div>
-                <Popconfirm
-                  title="删除此会话？"
-                  okText="删除"
-                  cancelText="取消"
-                  disabled={busy}
-                  onConfirm={(e) => {
-                    e?.stopPropagation()
-                    onDelete(item.id)
-                  }}
-                  onCancel={(e) => e?.stopPropagation()}
-                >
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    icon={<DeleteOutlined />}
+                <div className="agent-session-history-actions">
+                  {showEdit ? (
+                    <Tooltip title="编辑">
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<EditOutlined />}
+                        disabled={busy}
+                        className="agent-session-history-action"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onEdit?.(item)
+                          setOpen(false)
+                        }}
+                      />
+                    </Tooltip>
+                  ) : null}
+                  <Popconfirm
+                    title="删除此会话？"
+                    okText="删除"
+                    cancelText="取消"
                     disabled={busy}
-                    className="agent-session-history-delete"
-                    onClick={(e) => e.stopPropagation()}
-                  />
-                </Popconfirm>
+                    onConfirm={(e) => {
+                      e?.stopPropagation()
+                      onDelete(item.id)
+                    }}
+                    onCancel={(e) => e?.stopPropagation()}
+                  >
+                    <Button
+                      type="text"
+                      size="small"
+                      danger
+                      icon={<DeleteOutlined />}
+                      disabled={busy}
+                      className="agent-session-history-action agent-session-history-delete"
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                  </Popconfirm>
+                </div>
               </div>
             )
           })

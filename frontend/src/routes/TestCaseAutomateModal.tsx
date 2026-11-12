@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { apiJson, ApiError } from '../api/client'
 import { eventScreenshotKey, ExploreShotRail } from '../components/ExploreShotThumb'
 import ScriptCodeEditor from '../components/ScriptCodeEditor'
+import { TrialRunResult, formatTrialFailMessage } from '../components/TrialRunResult'
 import { VariablesTags } from '../components/TestDataVariables'
 
 type Step = { order: number; action: string; expected: string }
@@ -69,6 +70,7 @@ type AgentSession = {
     saved_ui_case_ids?: number[]
     _case_run_status?: string
     _execution_mode?: string
+    _trial?: import('../components/TrialRunResult').TrialResult
   } | null
 }
 
@@ -85,6 +87,27 @@ function errText(ex: unknown): string {
     return b.message ?? `请求失败 (${ex.status})`
   }
   return '请求失败'
+}
+
+function automateCanSaveDraft(session: AgentSession | null, scriptCode: string): boolean {
+  if (!session || session.saved_ui_case_id) return false
+  if ((session.execution_mode || session.plan?._execution_mode) === 'agent_once') return false
+  if (session.status === 'awaiting_confirm') return true
+  return session.status === 'error' && Boolean(scriptCode.trim())
+}
+
+const TRIAL_EVENT_TYPES = new Set([
+  'trial_start',
+  'trial_step',
+  'trial_done',
+  'trial_repair_start',
+])
+
+function isTrialStreamEvent(ev: SessionEvent): boolean {
+  const t = String(ev.type || '')
+  if (TRIAL_EVENT_TYPES.has(t)) return true
+  if (t === 'log' && String(ev.node || '') === 'trial') return true
+  return false
 }
 
 function eventLine(ev: SessionEvent): string {
@@ -232,6 +255,7 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
 
   function ingestEvents(events: SessionEvent[]) {
     events.forEach((ev, i) => {
+      if (isTrialStreamEvent(ev)) return
       const line = eventLine(ev)
       if (!line) return
       const key = `${ev.ts || ''}|${ev.type || ''}|${ev.node || ''}|${line}|${i}`
@@ -401,10 +425,13 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
       setSession(started)
       ingestEvents(started.events || [])
       const settled = await pollUntilTrialSettled(started.id)
+      setSession(settled)
+      setScriptOpen(true)
       if (settled.dry_run_status === 'passed') {
         message.success('试跑通过')
       } else {
-        message.error(settled.dry_run_error || '试跑失败')
+        const cid = settled.plan?._trial?.case_id || caseId
+        message.error(formatTrialFailMessage(cid, settled.dry_run_error || ''), 8)
       }
     } catch (e) {
       message.error(errText(e))
@@ -438,8 +465,11 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
   }, [logs])
   const scriptCode = useMemo(() => {
     const fromPlan = session?.plan?.case_scripts?.find((c) => c.ready && (c.code || '').trim())?.code
-    return (fromPlan || session?.playwright_code || '').trim()
+    const fromAny = session?.plan?.case_scripts?.find((c) => (c.code || '').trim())?.code
+    return (fromPlan || fromAny || session?.playwright_code || '').trim()
   }, [session])
+
+  const canEditScript = automateCanSaveDraft(session, scriptCode)
 
   useEffect(() => {
     const el = logBoxRef.current
@@ -484,9 +514,7 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
             >
               重新配置
             </Button>
-            {session?.status === 'awaiting_confirm' &&
-            !session.saved_ui_case_id &&
-            (session.execution_mode || session.plan?._execution_mode) !== 'agent_once' ? (
+            {canEditScript ? (
               <Button type="primary" loading={busy} onClick={() => void saveCases()}>
                 保存到 UI 用例
               </Button>
@@ -673,7 +701,8 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
                   {session.error_message || (session.status === 'cancelled' ? '已停止执行' : '探索失败')}
                 </p>
               )}
-              {session.status === 'awaiting_confirm' && (
+              {(session.status === 'awaiting_confirm' ||
+                (session.status === 'error' && scriptCode)) && (
                 <p>
                   已生成 {scriptCount} 条 Playwright 脚本
                   {scriptCode ? (
@@ -732,11 +761,11 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
               onChange={setTrialHeaded}
               checkedChildren="有头"
               unCheckedChildren="无头"
-              disabled={trialBusy || session?.status !== 'awaiting_confirm'}
+              disabled={trialBusy || !canEditScript}
             />
             <Button
               loading={trialBusy}
-              disabled={!scriptCode || trialBusy || session?.status !== 'awaiting_confirm'}
+              disabled={!scriptCode || trialBusy || !canEditScript}
               onClick={() => void trialRun()}
             >
               试跑
@@ -763,24 +792,17 @@ export default function TestCaseAutomateModal({ open, projectId, testCase, onClo
         ]}
       >
         {session?.dry_run_status ? (
-          <p style={{ marginBottom: 8 }}>
-            <Tag
-              color={
-                session.dry_run_status === 'passed'
-                  ? 'success'
-                  : session.dry_run_status === 'running'
-                    ? 'processing'
-                    : 'error'
-              }
-            >
-              试跑 {session.dry_run_status}
-            </Tag>
-            {session.dry_run_error ? (
-              <span className="error" style={{ marginLeft: 8 }}>
-                {session.dry_run_error}
-              </span>
-            ) : null}
-          </p>
+          <TrialRunResult
+            projectId={projectId}
+            sessionId={session.id}
+            trial={session.plan?._trial}
+            status={session.dry_run_status}
+            caseId={session.plan?._trial?.case_id}
+            errorMessage={session.dry_run_error}
+            className="ui-agent-trial-result--in-modal"
+            hideHead={false}
+            variant="modal"
+          />
         ) : null}
         <ScriptCodeEditor
           className="testcase-automate-script-monaco"

@@ -83,11 +83,13 @@ def test_build_plan_from_prompt_has_empty_matrix(monkeypatch):
         base_url="https://ex.com",
         llm_cfg=LlmRuntime(api_base="https://example.com/v1", api_key="k", model="m", allowed_models_csv=""),
     )
-    assert plan["matrix"] == []
     assert plan["case_scripts"] == []
     assert plan["goal"]
     assert len(plan["checklist"]) >= 1
+    assert plan.get("_sequential_matrix") and len(plan.get("matrix") or []) >= 2
     assert "不要输出 matrix" in captured["messages"][0]["content"]
+    assert "创建项目" not in captured["messages"][0]["content"]
+    assert "规划提示" in captured["messages"][1]["content"] or "业务操作" in captured["messages"][0]["content"]
     assert "username" in captured["messages"][0]["content"]
     creds = credentials_from_plan(plan)
     assert creds.get("username") == "admin"
@@ -112,8 +114,8 @@ def test_build_plan_from_prompt_falls_back_on_bad_json(monkeypatch):
     )
     assert plan["goal"]
     assert plan["start_path"].startswith("/")
-    assert plan["matrix"] == []
     assert len(plan["checklist"]) >= 1
+    assert len(plan.get("matrix") or []) >= 1
 
 
 def test_revise_script_asks_for_python_not_json(monkeypatch):
@@ -480,8 +482,15 @@ def test_ui_scenario_agent_confirm_writes_case(monkeypatch):
         assert conf.status_code == 200, conf.text
         assert conf.json()["status"] == "confirmed"
         assert conf.json()["saved_ui_case_id"] is not None
+        assert conf.json()["saved_ui_suite_id"] is not None
 
         case_id = conf.json()["saved_ui_case_id"]
+        suite_id = conf.json()["saved_ui_suite_id"]
+        sr = client.get(f"/api/v1/projects/{pid}/ui-suites/{suite_id}", headers=h)
+        assert sr.status_code == 200
+        assert sr.json()["case_ids"] == [case_id]
+        assert sr.json()["env_id"] == env_id
+
         gr = client.get(f"/api/v1/projects/{pid}/ui-cases/{case_id}", headers=h)
         assert gr.status_code == 200
         assert gr.json()["name"] == "打开首页 (Agent)"
@@ -495,6 +504,633 @@ def test_ui_scenario_agent_confirm_writes_case(monkeypatch):
         vars_ = gr.json().get("variables") or {}
         assert vars_ == {}
         assert gr.json().get("auth_mode") is None
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_confirm_cancel_action_rejected(monkeypatch):
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+    from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+    from app.services.api_automation.api_scenario_events import get_event_bus
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: __import__(
+            "app.services.ai.effective_ai_settings", fromlist=["LlmRuntime"]
+        ).LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_nocancel", "p")
+    tok = _login("uisa_nocancel", "p")
+    pid = _project(tok, "UISANoCancel")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    def fake_explore(db, session_id: int) -> None:
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "awaiting_confirm"
+        row.playwright_code = 'async function run(page) {\n  await page.goto("/");\n}\n'
+        get_event_bus().append(row.thread_id, {"type": "done", "status": "awaiting_confirm"})
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "打开首页", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        sid = cr.json()["id"]
+
+        bad = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sid}/confirm",
+            headers=h,
+            json={"action": "cancel"},
+        )
+        assert bad.status_code == 400
+        got = client.get(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sid}",
+            headers=h,
+        )
+        assert got.status_code == 200
+        assert got.json()["status"] == "awaiting_confirm"
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_reopen_cancelled_session_restores_draft(monkeypatch):
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+    from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+    from app.services.api_automation.api_scenario_events import get_event_bus
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: __import__(
+            "app.services.ai.effective_ai_settings", fromlist=["LlmRuntime"]
+        ).LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_reopen", "p")
+    tok = _login("uisa_reopen", "p")
+    pid = _project(tok, "UISAReopen")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    script = 'async function run(page) {\n  await page.goto("/");\n}\n'
+
+    def fake_explore(db, session_id: int) -> None:
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "awaiting_confirm"
+        row.playwright_code = script
+        get_event_bus().append(row.thread_id, {"type": "done", "status": "awaiting_confirm"})
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "打开首页", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        sid = cr.json()["id"]
+
+        db = TestingSessionLocal()
+        try:
+            row = db.get(UiScenarioAgentSession, sid)
+            assert row is not None
+            row.status = "cancelled"
+            db.commit()
+        finally:
+            db.close()
+
+        reopened = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sid}/reopen",
+            headers=h,
+        )
+        assert reopened.status_code == 200, reopened.text
+        assert reopened.json()["status"] == "awaiting_confirm"
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_reopen_confirmed_session_then_confirm_writes_new_case(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+    from app.models.ui_automation.ui_automation import UiCase, UiScenarioAgentSession
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: __import__(
+            "app.services.ai.effective_ai_settings", fromlist=["LlmRuntime"]
+        ).LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_reopen_conf", "p")
+    tok = _login("uisa_reopen_conf", "p")
+    pid = _project(tok, "UISAReopenConf")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    script = 'async function run(page) {\n  await page.goto("/");\n}\n'
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.services.api_automation.api_scenario_events import get_event_bus
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "awaiting_confirm"
+        row.playwright_code = script
+        get_event_bus().append(row.thread_id, {"type": "done", "status": "awaiting_confirm"})
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "打开首页", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        sid = cr.json()["id"]
+
+        first = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sid}/confirm",
+            headers=h,
+            json={"action": "confirm", "name": "首页", "status": "ready"},
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["status"] == "confirmed"
+        first_case_id = first.json()["saved_ui_case_id"]
+        assert first_case_id is not None
+
+        reopened = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sid}/reopen",
+            headers=h,
+        )
+        assert reopened.status_code == 200, reopened.text
+        assert reopened.json()["status"] == "awaiting_confirm"
+
+        second = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sid}/confirm",
+            headers=h,
+            json={"action": "confirm", "name": "首页 副本", "status": "ready"},
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["status"] == "confirmed"
+        second_case_id = second.json()["saved_ui_case_id"]
+        assert second_case_id is not None
+        assert second_case_id != first_case_id
+
+        db = TestingSessionLocal()
+        try:
+            assert db.get(UiCase, first_case_id) is not None
+            assert db.get(UiCase, second_case_id) is not None
+        finally:
+            db.close()
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_confirm_writes_when_session_status_error(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+    from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+    from app.services.api_automation.api_scenario_events import get_event_bus
+    from app.services.ui_automation.ui_scenario_agent import MANUAL_STOP_MESSAGE
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: __import__(
+            "app.services.ai.effective_ai_settings", fromlist=["LlmRuntime"]
+        ).LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_err", "p")
+    tok = _login("uisa_err", "p")
+    pid = _project(tok, "UISAErr")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    script = 'async function run(page) {\n  await page.goto("/");\n}\n'
+
+    def fake_explore(db, session_id: int) -> None:
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "error"
+        row.error_message = MANUAL_STOP_MESSAGE
+        row.plan_json = {"goal": "打开首页", "start_path": "/", "case_name": "打开首页"}
+        row.playwright_code = script
+        get_event_bus().append(row.thread_id, {"type": "done", "status": "error"})
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "打开首页", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201, cr.text
+        sess = cr.json()
+        assert sess["status"] == "error"
+
+        conf = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sess['id']}/confirm",
+            headers=h,
+            json={"action": "confirm", "name": "停止后导入", "status": "ready"},
+        )
+        assert conf.status_code == 200, conf.text
+        assert conf.json()["status"] == "confirmed"
+        assert conf.json()["saved_ui_case_id"] is not None
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_ui_scenario_agent_confirm_case_ids_and_overrides(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_batch", "p")
+    tok = _login("uisa_batch", "p")
+    pid = _project(tok, "UISABatch")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    script1 = "async function run(page) {\n  await page.goto('/one');\n}"
+    script2 = "async function run(page) {\n  await page.goto('/two');\n}"
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+        from app.services.api_automation.api_scenario_events import get_event_bus
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "awaiting_confirm"
+        row.plan_json = {
+            "goal": "multi",
+            "case_scripts": [
+                {"id": "case-1", "name": "One", "ready": False, "code": script1},
+                {"id": "case-2", "name": "Two", "ready": True, "code": script2},
+            ],
+        }
+        row.playwright_code = script1
+        get_event_bus().append(row.thread_id, {"type": "done", "status": "awaiting_confirm"})
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "生成两条", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        sess_id = cr.json()["id"]
+
+        override = "async function run(page) {\n  await page.goto('/one-override');\n}"
+        conf = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sess_id}/confirm",
+            headers=h,
+            json={
+                "action": "confirm",
+                "status": "ready",
+                "case_ids": ["case-1"],
+                "case_overrides": [{"id": "case-1", "code": override}],
+            },
+        )
+        assert conf.status_code == 200, conf.text
+        body = conf.json()
+        assert body["status"] == "confirmed"
+        assert len(body["plan"]["saved_ui_case_ids"]) == 1
+        assert body["saved_ui_suite_id"] is not None
+
+        case_id = body["saved_ui_case_id"]
+        suite_id = body["saved_ui_suite_id"]
+        sr = client.get(f"/api/v1/projects/{pid}/ui-suites/{suite_id}", headers=h)
+        assert sr.status_code == 200
+        assert sr.json()["case_ids"] == [case_id]
+
+        gr = client.get(f"/api/v1/projects/{pid}/ui-cases/{case_id}", headers=h)
+        assert gr.status_code == 200
+        assert "/one-override" in gr.json()["script"]
+
+        list_r = client.get(f"/api/v1/projects/{pid}/ui-cases/?page=1&page_size=50", headers=h)
+        assert list_r.status_code == 200
+        names = [item["name"] for item in list_r.json()["items"]]
+        assert sum(1 for n in names if "case-2" in n or "Two" in n) == 0
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_ui_scenario_agent_confirm_creates_ordered_suite(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_suite", "p")
+    tok = _login("uisa_suite", "p")
+    pid = _project(tok, "UISASuite")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    s1 = "async function run(page) {\n  await page.goto('/a');\n}"
+    s2 = "async function run(page) {\n  await page.goto('/b');\n}"
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+        from app.services.api_automation.api_scenario_events import get_event_bus
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        assert row is not None
+        row.status = "awaiting_confirm"
+        row.plan_json = {
+            "goal": "CRUD 探索",
+            "case_name": "项目 CRUD",
+            "case_scripts": [
+                {"id": "uc-1", "name": "Create", "ready": True, "code": s1},
+                {"id": "uc-2", "name": "Read", "ready": True, "code": s2},
+            ],
+        }
+        get_event_bus().append(row.thread_id, {"type": "done", "status": "awaiting_confirm"})
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "探索", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        sess_id = cr.json()["id"]
+
+        conf = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{sess_id}/confirm",
+            headers=h,
+            json={"action": "confirm", "status": "ready", "create_suite": True},
+        )
+        assert conf.status_code == 200, conf.text
+        body = conf.json()
+        assert body["saved_ui_suite_id"] is not None
+        assert len(body["plan"]["saved_ui_case_ids"]) == 2
+
+        suite_id = body["saved_ui_suite_id"]
+        sr = client.get(f"/api/v1/projects/{pid}/ui-suites/{suite_id}", headers=h)
+        assert sr.status_code == 200
+        assert sr.json()["name"] == "项目 CRUD"
+        assert sr.json()["env_id"] == env_id
+        assert sr.json()["case_ids"] == body["plan"]["saved_ui_case_ids"]
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_ui_scenario_agent_confirm_suite_custom_fields(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_suite_fields", "p")
+    tok = _login("uisa_suite_fields", "p")
+    pid = _project(tok, "UISASuiteFields")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "session-env", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    session_env_id = er.json()["id"]
+
+    er2 = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "suite-env", "base_url": "https://suite.example.com", "is_default": False},
+    )
+    assert er2.status_code == 201
+    suite_env_id = er2.json()["id"]
+
+    script = "async function run(page) {\n  await page.goto('/');\n}"
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        row.status = "awaiting_confirm"
+        row.plan_json = {
+            "goal": "fallback goal",
+            "case_scripts": [{"id": "x", "name": "X", "code": script}],
+        }
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "solo", "env_id": session_env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        conf = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{cr.json()['id']}/confirm",
+            headers=h,
+            json={
+                "action": "confirm",
+                "status": "ready",
+                "create_suite": True,
+                "suite_name": "我的套件",
+                "suite_description": "导入时填写",
+                "suite_env_id": suite_env_id,
+                "suite_browsers": ["firefox", "webkit"],
+                "suite_stop_on_fail": False,
+            },
+        )
+        assert conf.status_code == 200, conf.text
+        suite_id = conf.json()["saved_ui_suite_id"]
+        assert suite_id is not None
+        sr = client.get(f"/api/v1/projects/{pid}/ui-suites/{suite_id}", headers=h)
+        assert sr.status_code == 200
+        suite = sr.json()
+        assert suite["name"] == "我的套件"
+        assert suite["description"] == "导入时填写"
+        assert suite["env_id"] == suite_env_id
+        assert suite["browsers"] == ["firefox", "webkit"]
+        assert suite["stop_on_fail"] is False
+    finally:
+        agent_api.set_explore_runner(None)
+
+
+def test_ui_scenario_agent_confirm_skips_suite_when_disabled(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    from app.services.ai.effective_ai_settings import LlmRuntime
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+
+    monkeypatch.setattr(
+        "app.api.ui_automation.ui_scenario_agent.get_llm_runtime",
+        lambda db: LlmRuntime(
+            api_base="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            allowed_models_csv="m",
+        ),
+    )
+
+    _user("uisa_nosuite", "p")
+    tok = _login("uisa_nosuite", "p")
+    pid = _project(tok, "UISANoSuite")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    assert er.status_code == 201
+    env_id = er.json()["id"]
+
+    script = "async function run(page) {\n  await page.goto('/');\n}"
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        row.status = "awaiting_confirm"
+        row.plan_json = {"goal": "solo", "case_scripts": [{"id": "x", "name": "X", "code": script}]}
+        db.commit()
+
+    agent_api.set_explore_runner(fake_explore)
+    try:
+        cr = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+            headers=h,
+            json={"prompt": "solo", "env_id": env_id, "browser": "chromium"},
+        )
+        assert cr.status_code == 201
+        conf = client.post(
+            f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{cr.json()['id']}/confirm",
+            headers=h,
+            json={"action": "confirm", "status": "ready", "create_suite": False},
+        )
+        assert conf.status_code == 200
+        assert conf.json()["saved_ui_case_id"] is not None
+        assert conf.json()["saved_ui_suite_id"] is None
     finally:
         agent_api.set_explore_runner(None)
 
@@ -1354,6 +1990,14 @@ def test_ui_scenario_agent_trial_run(monkeypatch, tmp_path):
             assert body["dry_run_status"] == "passed"
             assert body["dry_run_error"] == ""
             assert body["status"] == "awaiting_confirm"
+            trial_msgs = [
+                m
+                for m in (body.get("messages") or [])
+                if isinstance(m, dict)
+                and m.get("role") == "assistant"
+                and "试跑" in str(m.get("content") or "")
+            ]
+            assert trial_msgs == []
             events = body.get("events") or []
             assert any(isinstance(ev, dict) and ev.get("type") == "trial_start" for ev in events)
             assert any(
@@ -1404,6 +2048,12 @@ def test_ui_scenario_agent_trial_run(monkeypatch, tmp_path):
             assert empty_body["dry_run_status"] == "error"
             assert "未返回任何执行步骤" in empty_body["dry_run_error"]
             assert (empty_body["plan"]["_trial"].get("step_results") or []) == []
+            assert not any(
+                isinstance(m, dict)
+                and m.get("role") == "assistant"
+                and "试跑" in str(m.get("content") or "")
+                for m in (empty_body.get("messages") or [])
+            )
 
             returned_rows.append({"action": "click", "status": "unknown"})
             unknown = client.post(
@@ -1773,17 +2423,41 @@ def test_ui_scenario_agent_trial_repair_reruns_and_writes_back(monkeypatch):
             assert failed_body["dry_run_status"] == "error"
             assert (failed_body["plan"]["_trial"]["failure"]["failure_snapshot"])
 
-            repaired = client.post(
-                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair",
+            assert failed_body["plan"]["case_scripts"][0]["code"] == old_script
+
+            preview = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair/preview",
                 headers=h,
                 json={"case_id": "TC-01"},
             )
-            assert repaired.status_code == 200, repaired.text
-            body = repaired.json()
+            assert preview.status_code == 200, preview.text
+            preview_body = preview.json()
+            rp = preview_body["plan"]["_trial"]["repair_preview"]
+            assert rp["before"].strip() == old_script.strip()
+            assert rp["after"].strip() == fixed_script.strip()
+            assert preview_body["plan"]["case_scripts"][0]["code"] == old_script
+
+            applied = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair/apply",
+                headers=h,
+                json={"script": fixed_script},
+            )
+            assert applied.status_code == 200, applied.text
+            apply_body = applied.json()
+            assert apply_body["plan"]["_trial"]["repair_attempts"] == 1
+            assert apply_body["plan"]["_trial"]["repair_preview"] is None
+            assert apply_body["plan"]["case_scripts"][0]["code"].strip() == fixed_script.strip()
+            assert apply_body["playwright_code"].strip() == fixed_script.strip()
+
+            passed = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-run",
+                headers=h,
+                json={"case_id": "TC-01", "headed": False, "script": fixed_script},
+            )
+            assert passed.status_code == 200, passed.text
+            body = passed.json()
             assert body["dry_run_status"] == "passed"
             assert body["plan"]["_trial"]["repair_attempts"] == 1
-            assert body["plan"]["case_scripts"][0]["code"] == fixed_script
-            assert body["playwright_code"] == fixed_script
 
             from app.models.ui_automation.ui_automation import UiScenarioAgentSession
 
@@ -1803,12 +2477,106 @@ def test_ui_scenario_agent_trial_repair_reruns_and_writes_back(monkeypatch):
             finally:
                 db.close()
             limited = client.post(
-                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair",
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair/preview",
                 headers=h,
                 json={"case_id": "TC-01"},
             )
             assert limited.status_code == 400
             assert "2 轮上限" in limited.text
+
+            legacy = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair",
+                headers=h,
+                json={"case_id": "TC-01"},
+            )
+            assert legacy.status_code == 400
+    finally:
+        agent_api.set_explore_runner(None)
+        agent_api.set_trial_runner(None)
+
+
+def test_ui_scenario_agent_trial_repair_discard_preview(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+    from app.api.ui_automation import ui_scenario_agent as agent_api
+    from app.services.ai.effective_ai_settings import LlmRuntime
+
+    runtime = LlmRuntime(
+        api_base="https://example.com/v1",
+        api_key="test-key",
+        model="m",
+        allowed_models_csv="m",
+    )
+    monkeypatch.setattr("app.api.ui_automation.ui_scenario_agent.get_llm_runtime", lambda db: runtime)
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_scenario_agent.get_llm_runtime", lambda db: runtime
+    )
+
+    _user("uisa_trial_discard", "p")
+    tok = _login("uisa_trial_discard", "p")
+    pid = _project(tok, "UISATrialDiscard")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={"name": "local", "base_url": "https://app.example.com", "is_default": True},
+    )
+    env_id = er.json()["id"]
+    script = "async function run(page, agent) {\n  await page.goto('/');\n}\n"
+
+    def fake_explore(db, session_id: int) -> None:
+        from app.models.ui_automation.ui_automation import UiScenarioAgentSession
+
+        row = db.get(UiScenarioAgentSession, session_id)
+        row.status = "awaiting_confirm"
+        row.plan_json = {
+            "case_scripts": [
+                {"id": "TC-01", "name": "t", "ready": True, "code": script, "needs_auth": False}
+            ],
+        }
+        row.playwright_code = script
+        db.commit()
+
+    def fake_trial(db, session_id: int) -> None:
+        from app.services.ui_automation.ui_scenario_agent import execute_session_trial_run
+
+        execute_session_trial_run(db, session_id)
+
+    monkeypatch.setattr(
+        "app.services.ui_automation.ui_codegen_agents.repair_trial_script",
+        lambda **_kwargs: (script + "\n", []),
+    )
+    agent_api.set_explore_runner(fake_explore)
+    agent_api.set_trial_runner(fake_trial)
+    try:
+        with patch(
+            "app.services.ui_automation.ui_runner.execute_ui_script",
+            return_value=[{"status": "error", "error_message": "boom"}],
+        ):
+            created = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions",
+                headers=h,
+                json={"prompt": "x", "env_id": env_id},
+            ).json()
+            client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-run",
+                headers=h,
+                json={"case_id": "TC-01", "headed": False},
+            )
+            client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair/preview",
+                headers=h,
+                json={"case_id": "TC-01"},
+            )
+            discarded = client.post(
+                f"/api/v1/projects/{pid}/ui-scenario-agent/sessions/{created['id']}/trial-repair/discard",
+                headers=h,
+            )
+            assert discarded.status_code == 200, discarded.text
+            assert discarded.json()["plan"]["_trial"]["repair_preview"] is None
+            assert discarded.json()["plan"]["case_scripts"][0]["code"] == script
+            assert discarded.json()["plan"]["_trial"]["repair_attempts"] == 0
     finally:
         agent_api.set_explore_runner(None)
         agent_api.set_trial_runner(None)
