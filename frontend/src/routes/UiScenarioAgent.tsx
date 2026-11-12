@@ -2315,7 +2315,7 @@ export default function UiScenarioAgent() {
                           key="repair-preview"
                           loading={repairPreviewBusy}
                           disabled={trialBusy || repairPreviewBusy || !canRepairTrial}
-                          onClick={() => void previewTrialRepair(trialMeta.case_id!)}
+                          onClick={() => void previewTrialRepair(trialMeta!.case_id!)}
                         >
                           {canRepairTrial
                             ? `AI 修复（${repairAttempts + 1}/2）`
@@ -2326,7 +2326,7 @@ export default function UiScenarioAgent() {
                           type="primary"
                           loading={repairPreviewBusy}
                           disabled={trialBusy || repairPreviewBusy || !canRepairTrial}
-                          onClick={() => void previewTrialRepair(trialMeta.case_id!)}
+                          onClick={() => void previewTrialRepair(trialMeta!.case_id!)}
                         >
                           {canRepairTrial
                             ? `AI 修复并试跑（${repairAttempts + 1}/2）`
