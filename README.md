@@ -31,7 +31,19 @@ docker compose up -d && docker compose ps
 MYSQL_PORT=13306 MILVUS_PORT=29530 docker compose up -d
 ```
 
-MySQL 数据库：`raina`，用户/密码：`raina` / `raina`（与默认 `MYSQL_DSN` 匹配）。然后按下方步骤本机启动后端 / Worker / 前端。
+MySQL 数据库：`raina`，用户/密码：`raina` / `raina`（与默认 `MYSQL_DSN` 匹配）。中间件起来之后，可用脚本同时启动后端、Celery Worker 和前端（Ctrl+C 一并停止）：
+
+```bash
+./scripts/dev.sh          # macOS / Linux
+./scripts/dev.sh --beat   # 额外启动 Celery Beat
+```
+
+```powershell
+.\scripts\dev.ps1         # Windows（Worker 自动使用 --pool=solo）
+.\scripts\dev.ps1 -Beat
+```
+
+Windows 若提示无法加载脚本，改用 `powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1`。需要分步启动或首次安装依赖时，见下方「后端」「前端」。
 
 更完整步骤见 `article/《RainaAI测试平台》-第1节：项目部署和启动.md`。
 
