@@ -145,6 +145,10 @@ class AiConfirmRequest(BaseModel):
     requirement_id: int | None = None
 
 
+class AiDraftExportRequest(BaseModel):
+    cases: list[GeneratedCase] = Field(min_length=1)
+
+
 class AiSessionUpsert(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     messages: list[ChatMessage] = Field(default_factory=list)

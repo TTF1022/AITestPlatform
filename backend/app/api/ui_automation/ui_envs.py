@@ -113,6 +113,17 @@ def _try_encode_secrets(secrets: dict[str, str]) -> str | None:
         raise AppError("bad_request", UI_ENV_SECRETS_ENCRYPT_FAILED, detail=str(ex), status_code=400) from ex
 
 
+def _try_apply_secrets(
+    blob: str | None,
+    upserts: dict[str, str] | None,
+    remove_keys: list[str] | None,
+) -> str | None:
+    try:
+        return api_env_secrets.apply_secret_updates(blob, upserts, remove_keys)
+    except ValueError as ex:
+        raise AppError("bad_request", UI_ENV_SECRETS_ENCRYPT_FAILED, detail=str(ex), status_code=400) from ex
+
+
 def _dump_accounts(items: list) -> list[dict]:
     out = []
     for it in items:
@@ -209,8 +220,12 @@ def update_env(
         row.viewport_json = data["viewport"] or {"width": 1280, "height": 720}
     if "variables" in data:
         row.variables_json = data["variables"] or {}
-    if "secrets" in data:
-        row.secrets_encrypted = _try_encode_secrets(data["secrets"] or {})
+    if "secrets" in data or "remove_secret_keys" in data:
+        row.secrets_encrypted = _try_apply_secrets(
+            row.secrets_encrypted,
+            data.get("secrets"),
+            data.get("remove_secret_keys"),
+        )
     if "accounts" in data:
         dumped = _dump_accounts(body.accounts or [])
         row.accounts_json = dumped

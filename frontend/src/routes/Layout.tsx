@@ -6,9 +6,12 @@ import {
   CloudServerOutlined,
   DashboardOutlined,
   DesktopOutlined,
+  DownOutlined,
   ExperimentOutlined,
   FileTextOutlined,
   HistoryOutlined,
+  LockOutlined,
+  LogoutOutlined,
   MobileOutlined,
   ProjectOutlined,
   SettingOutlined,
@@ -22,7 +25,7 @@ import type { MenuProps } from 'antd'
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { Link, NavLink, Outlet, matchPath, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Outlet, matchPath, useLocation, useNavigate } from 'react-router-dom'
 import { REMEMBER_LOGIN_KEY, SAVED_PASSWORD_KEY, useAuth } from '../auth/AuthContext'
 import { ApiError, apiJson } from '../api/client'
 import { activeDomain, activeTab, DOMAIN_SECTIONS, DOMAINS, projectPath } from './domainNav'
@@ -45,6 +48,13 @@ type Project = {
   id: number
   name: string
   description: string | null
+}
+
+type ProjectPage = {
+  items: Project[]
+  total: number
+  page: number
+  page_size: number
 }
 
 type Me = {
@@ -88,6 +98,7 @@ export default function Layout() {
   const nav = useNavigate()
   const location = useLocation()
   const [passwordModalOpen, setPasswordModalOpen] = useState(false)
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
   const [passwordSubmitting, setPasswordSubmitting] = useState(false)
   const [passwordForm] = Form.useForm<ChangePasswordForm>()
   const [lastProjectId, setLastProjectId] = useState<string | null>(loadLastProjectId)
@@ -114,8 +125,8 @@ export default function Layout() {
   })
 
   const projectsQuery = useQuery({
-    queryKey: ['projects'],
-    queryFn: () => apiJson<Project[]>('/api/v1/projects/'),
+    queryKey: ['projects', 'switcher'],
+    queryFn: () => apiJson<ProjectPage>('/api/v1/projects/?page=1&page_size=100'),
   })
 
   useEffect(() => {
@@ -128,6 +139,59 @@ export default function Layout() {
   const currentDomain = sidebarProjectId ? activeDomain(location.pathname, sidebarProjectId) : null
   const currentName = projectDetail.data?.name
   const meLabel = meQuery.data?.full_name?.trim() || meQuery.data?.username
+  const accountKey =
+    location.pathname === '/projects'
+      ? 'projects'
+      : location.pathname.startsWith('/admin/ai-settings')
+        ? 'ai-settings'
+        : location.pathname.startsWith('/admin/ai-logs')
+          ? 'ai-logs'
+          : location.pathname.startsWith('/admin/users')
+            ? 'users'
+            : null
+
+  const userMenu: MenuProps = {
+    selectedKeys: accountKey ? [accountKey] : [],
+    items: [
+      { key: 'projects', icon: <ProjectOutlined />, label: '项目管理' },
+      ...(meQuery.data?.is_superuser
+        ? [
+            { type: 'divider' as const },
+            { key: 'ai-settings', icon: <SettingOutlined />, label: '系统 AI 配置' },
+            { key: 'ai-logs', icon: <HistoryOutlined />, label: 'AI 调用日志' },
+            { key: 'users', icon: <UserOutlined />, label: '用户管理' },
+          ]
+        : []),
+      { type: 'divider' as const },
+      { key: 'password', icon: <LockOutlined />, label: '修改密码' },
+      { key: 'logout', icon: <LogoutOutlined />, label: '退出' },
+    ],
+    onClick: ({ key }) => {
+      setUserMenuOpen(false)
+      if (key === 'projects') {
+        nav('/projects')
+        return
+      }
+      if (key === 'ai-settings') {
+        nav('/admin/ai-settings')
+        return
+      }
+      if (key === 'ai-logs') {
+        nav('/admin/ai-logs')
+        return
+      }
+      if (key === 'users') {
+        nav('/admin/users')
+        return
+      }
+      if (key === 'password') {
+        openPasswordModal()
+        return
+      }
+      logout()
+      nav('/login')
+    },
+  }
 
   function switchToProject(nextId: string) {
     if (projectId && nextId === projectId) return
@@ -147,25 +211,42 @@ export default function Layout() {
     if (projectsQuery.isError) {
       return { items: [{ key: 'error', label: '加载失败', disabled: true }] }
     }
-    const rows = projectsQuery.data ?? []
+    const pageData = projectsQuery.data
+    const rows = pageData?.items ?? []
     if (rows.length === 0) {
       return { items: [{ key: 'empty', label: '暂无项目', disabled: true }] }
     }
+    const moreThanSwitcher = (pageData?.total ?? 0) > rows.length
     return {
-      items: rows.map((project) => {
-        const current = projectId === String(project.id)
-        return {
-          key: String(project.id),
-          disabled: current,
-          label: (
-            <span className="topbar-switch-item">
-              <span className="topbar-switch-name">{project.name}</span>
-              {current && <CheckOutlined />}
-            </span>
-          ),
-        }
-      }),
-      onClick: ({ key }) => switchToProject(key),
+      items: [
+        ...rows.map((project) => {
+          const current = projectId === String(project.id)
+          return {
+            key: String(project.id),
+            disabled: current,
+            label: (
+              <span className="topbar-switch-item">
+                <span className="topbar-switch-name">{project.name}</span>
+                {current && <CheckOutlined />}
+              </span>
+            ),
+          }
+        }),
+        ...(moreThanSwitcher
+          ? [
+              { type: 'divider' as const },
+              {
+                key: 'more',
+                label: '更多项目请在「项目管理」中搜索',
+                disabled: true,
+              },
+            ]
+          : []),
+      ],
+      onClick: ({ key }) => {
+        if (key === 'more') return
+        switchToProject(key)
+      },
     }
   })()
 
@@ -226,49 +307,24 @@ export default function Layout() {
         </div>
         <div className="spacer" />
         <div className="topbar-actions">
-          {meLabel && <span className="topbar-user muted">{meLabel}</span>}
-          <button type="button" className="btn ghost" onClick={openPasswordModal}>
-            修改密码
-          </button>
-          <button
-            type="button"
-            className="btn ghost"
-            onClick={() => {
-              logout()
-              nav('/login')
-            }}
+          <Dropdown
+            menu={userMenu}
+            trigger={['click']}
+            placement="bottomRight"
+            open={userMenuOpen}
+            onOpenChange={setUserMenuOpen}
           >
-            退出
-          </button>
+            <button type="button" className="topbar-user-btn" aria-label="账户与系统菜单">
+              <UserOutlined />
+              <span className="topbar-user">{meLabel || '账户'}</span>
+              <DownOutlined />
+            </button>
+          </Dropdown>
         </div>
       </header>
       <div className="body-row">
-        <aside className="sidebar">
-          <div className="sidebar-section">
-            <div className="sidebar-label">工作台</div>
-            <NavLink to="/projects" end className="sidebar-link">
-              <ProjectOutlined className="sidebar-link-icon" />
-              项目管理
-            </NavLink>
-            {meQuery.data?.is_superuser && (
-              <>
-                <NavLink to="/admin/ai-settings" className="sidebar-link">
-                  <SettingOutlined className="sidebar-link-icon" />
-                  系统 AI 配置
-                </NavLink>
-                <NavLink to="/admin/ai-logs" className="sidebar-link">
-                  <HistoryOutlined className="sidebar-link-icon" />
-                  AI 调用日志
-                </NavLink>
-                <NavLink to="/admin/users" className="sidebar-link">
-                  <UserOutlined className="sidebar-link-icon" />
-                  用户管理
-                </NavLink>
-              </>
-            )}
-          </div>
-
-          {showProjectSidebar && sidebarProjectId && (
+        {showProjectSidebar && sidebarProjectId && (
+          <aside className="sidebar">
             <div className="sidebar-section">
               <div className="sidebar-label">当前项目</div>
               <nav className="sidebar-nav">
@@ -293,8 +349,8 @@ export default function Layout() {
                 ))}
               </nav>
             </div>
-          )}
-        </aside>
+          </aside>
+        )}
         <main className="content-main">
           <Outlet />
         </main>

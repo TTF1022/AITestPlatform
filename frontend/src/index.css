@@ -211,25 +211,40 @@ a:hover {
   flex-shrink: 0;
 }
 
-.topbar-actions .btn.ghost {
+.topbar-user-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   height: 28px;
-  padding: 0 0.55rem;
-  font-size: 0.8125rem;
+  max-width: 200px;
+  padding: 0 0.45rem 0 0.55rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
   color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
 }
 
-.topbar-actions .btn.ghost:hover:not(:disabled) {
+.topbar-user-btn:hover {
+  border-color: var(--color-border);
   color: var(--color-text);
+  background: var(--color-bg-hover);
 }
 
 .topbar-user {
   font-size: 0.8125rem;
-  max-width: 160px;
+  max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--color-text-secondary);
-  margin-right: 0.25rem;
+  color: inherit;
 }
 
 .body-row {
@@ -573,6 +588,17 @@ a:hover {
   overflow: auto;
 }
 
+.list-page-body.is-projects {
+  overflow: hidden;
+  flex-direction: column;
+}
+
+.list-page-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
 .list-page-body.is-table .list-page-table {
   flex: 1;
   min-height: 0;
@@ -606,6 +632,15 @@ a:hover {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.testcase-card-title {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+  -webkit-box-orient: unset;
+  word-break: break-word;
+  white-space: normal;
 }
 
 .list-card-meta {
@@ -2479,7 +2514,9 @@ pre.body-preview {
 .ai-generate-drafts-toolbar {
   flex-shrink: 0;
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
 }
 
@@ -2498,6 +2535,114 @@ pre.body-preview {
 
 .ai-generate-drafts-body.is-grid .ai-generate-empty {
   flex: 1;
+}
+
+.ai-generate-drafts-body.is-mindmap {
+  overflow: hidden;
+}
+
+.ai-generate-drafts-body.is-mindmap .ai-generate-empty {
+  flex: 1;
+}
+
+.draft-mindmap-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draft-mindmap-wrap:fullscreen {
+  width: 100%;
+  height: 100%;
+  padding: 12px;
+  box-sizing: border-box;
+  background: var(--color-bg-surface);
+}
+
+.draft-mindmap-wrap:fullscreen .draft-mindmap-viewport {
+  flex: 1;
+  min-height: 0;
+}
+
+.draft-mindmap-wrap.is-empty {
+  justify-content: center;
+}
+
+.draft-mindmap-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.draft-mindmap-scale-hint {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  min-width: 2.5rem;
+  text-align: right;
+}
+
+.draft-mindmap-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  cursor: grab;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-bg-elevated, var(--color-bg-surface));
+  touch-action: none;
+}
+
+.draft-mindmap-viewport:active {
+  cursor: grabbing;
+}
+
+.draft-mindmap-canvas {
+  display: block;
+}
+
+.draft-mindmap-edge {
+  stroke: var(--color-border);
+  stroke-width: 1.25;
+}
+
+.draft-mindmap-node-bg {
+  fill: var(--color-bg-surface);
+  stroke: var(--color-border);
+  stroke-width: 1;
+}
+
+.draft-mindmap-node.is-root .draft-mindmap-node-bg {
+  fill: color-mix(in srgb, var(--color-primary) 12%, var(--color-bg-surface));
+  stroke: color-mix(in srgb, var(--color-primary) 40%, var(--color-border));
+}
+
+.draft-mindmap-node.is-module .draft-mindmap-node-bg {
+  fill: color-mix(in srgb, var(--color-primary) 8%, var(--color-bg-surface));
+}
+
+.draft-mindmap-node.is-case {
+  cursor: pointer;
+}
+
+.draft-mindmap-node.is-case:hover .draft-mindmap-node-bg {
+  stroke: var(--color-primary);
+}
+
+.draft-mindmap-node.is-case:focus-visible .draft-mindmap-node-bg {
+  stroke: var(--color-primary);
+  stroke-width: 2;
+}
+
+.draft-mindmap-node-text {
+  font-size: 12px;
+  fill: var(--color-text);
+  pointer-events: none;
+}
+
+.draft-mindmap-node.is-detail .draft-mindmap-node-text {
+  fill: var(--color-text-secondary);
 }
 
 .ai-generate-draft-grid {

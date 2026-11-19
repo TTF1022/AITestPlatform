@@ -29,6 +29,7 @@ class TestCaseStepIn(BaseModel):
 
 class TestCaseCreate(BaseModel):
     title: str = Field(min_length=1, max_length=512)
+    case_code: str | None = Field(default=None, max_length=32)
     module: str | None = Field(default=None, max_length=128)
     precondition: str | None = Field(default=None, max_length=65535)
     test_data: str | None = Field(default=None, max_length=65535)
@@ -69,6 +70,7 @@ class TestCaseCreate(BaseModel):
 
 class TestCaseUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=512)
+    case_code: str | None = Field(default=None, max_length=32)
     module: str | None = Field(default=None, max_length=128)
     precondition: str | None = Field(default=None, max_length=65535)
     test_data: str | None = Field(default=None, max_length=65535)
@@ -123,6 +125,7 @@ class TestCaseOut(BaseModel):
     project_id: int
     requirement_id: int | None
     title: str
+    case_code: str
     module: str | None = None
     precondition: str | None = None
     test_data: str | None = None

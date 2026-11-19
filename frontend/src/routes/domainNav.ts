@@ -86,10 +86,10 @@ export const DOMAINS: DomainNav[] = [
       'api-case-agent',
     ],
     tabs: [
-      { label: '场景 Agent', to: 'api-agent', matches: ['api-agent'] },
-      { label: '单接口 Agent', to: 'api-case-agent', matches: ['api-case-agent'] },
       { label: '接口资产', to: 'api-specs', matches: ['api-specs'] },
       { label: '接口管理', to: 'api-definitions', matches: ['api-definitions'] },
+      { label: '场景 Agent', to: 'api-agent', matches: ['api-agent'] },
+      { label: '单接口 Agent', to: 'api-case-agent', matches: ['api-case-agent'] },
       { label: '单接口用例', to: 'api-cases', matches: ['api-cases'] },
       { label: '接口场景', to: 'api-suites', matches: ['api-suites'] },
       { label: '执行记录', to: 'api-runs', matches: ['api-runs'] },

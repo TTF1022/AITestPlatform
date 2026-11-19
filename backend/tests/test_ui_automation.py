@@ -366,6 +366,68 @@ def test_execute_ui_script_per_step_screenshots():
     assert emitted == ["goto", "fill", "click"]
 
 
+def test_ui_env_secrets_patch_merge(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "settings_encryption_key", key)
+
+    _user("ui_sec", "p")
+    tok = _login("ui_sec", "p")
+    pid = _project(tok, "UI_SEC")
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    er = client.post(
+        f"/api/v1/projects/{pid}/ui-envs/",
+        headers=h,
+        json={
+            "name": "sec-env",
+            "base_url": "https://app.example.com",
+            "secrets": {"password": "old-pw", "token": "tok-a"},
+        },
+    )
+    assert er.status_code == 201, er.text
+    env = er.json()
+    env_id = env["id"]
+    assert set(env["secret_keys"]) == {"password", "token"}
+    assert "old-pw" not in str(env)
+    assert "tok-a" not in str(env)
+
+    pr = client.patch(
+        f"/api/v1/projects/{pid}/ui-envs/{env_id}",
+        headers=h,
+        json={"secrets": {"password": "new-pw"}},
+    )
+    assert pr.status_code == 200, pr.text
+    body = pr.json()
+    assert set(body["secret_keys"]) == {"password", "token"}
+    assert "new-pw" not in str(body)
+
+    pr2 = client.patch(
+        f"/api/v1/projects/{pid}/ui-envs/{env_id}",
+        headers=h,
+        json={"remove_secret_keys": ["token"]},
+    )
+    assert pr2.status_code == 200, pr2.text
+    assert pr2.json()["secret_keys"] == ["password"]
+
+    pr3 = client.patch(
+        f"/api/v1/projects/{pid}/ui-envs/{env_id}",
+        headers=h,
+        json={"name": "sec-env-renamed"},
+    )
+    assert pr3.status_code == 200, pr3.text
+    assert pr3.json()["secret_keys"] == ["password"]
+    assert pr3.json()["name"] == "sec-env-renamed"
+
+    pr4 = client.patch(
+        f"/api/v1/projects/{pid}/ui-envs/{env_id}",
+        headers=h,
+        json={"remove_secret_keys": ["password"]},
+    )
+    assert pr4.status_code == 200, pr4.text
+    assert pr4.json()["secret_keys"] == []
+
+
 def test_env_case_run_project_scoped(monkeypatch):
     key = Fernet.generate_key().decode()
     monkeypatch.setattr(settings, "settings_encryption_key", key)

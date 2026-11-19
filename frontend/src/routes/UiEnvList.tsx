@@ -103,8 +103,29 @@ function errText(ex: unknown): string {
   return '请求失败'
 }
 
-function hasSecretRows(rows: Kv[] | undefined): boolean {
-  return (rows || []).some((r) => (r.key || '').trim())
+function secretRowsForEdit(keys: string[]): Kv[] {
+  if (!keys.length) return [{ key: '', value: '' }]
+  return [...keys.map((key) => ({ key, value: '' })), { key: '', value: '' }]
+}
+
+function buildSecretPatch(
+  secretRows: Kv[] | undefined,
+  existingKeys: string[],
+): { secrets?: Record<string, string>; remove_secret_keys?: string[] } {
+  const rows = secretRows || []
+  const currentKeys = new Set(rows.map((r) => (r.key || '').trim()).filter(Boolean))
+  const remove_secret_keys = existingKeys.filter((k) => !currentKeys.has(k))
+  const secrets: Record<string, string> = {}
+  for (const r of rows) {
+    const k = (r.key || '').trim()
+    if (!k) continue
+    const v = (r.value ?? '').trim()
+    if (v) secrets[k] = v
+  }
+  const out: { secrets?: Record<string, string>; remove_secret_keys?: string[] } = {}
+  if (Object.keys(secrets).length) out.secrets = secrets
+  if (remove_secret_keys.length) out.remove_secret_keys = remove_secret_keys
+  return out
 }
 
 export default function UiEnvList(_props: { embedded?: boolean } = {}) {
@@ -115,6 +136,7 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<UiEnv | null>(null)
+  const [existingSecretKeys, setExistingSecretKeys] = useState<string[]>([])
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -134,6 +156,7 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
   const save = useMutation({
     mutationFn: async (values: EnvForm) => {
       const browsers = values.browsers?.length ? values.browsers : ['chromium']
+      const secretPatch = editing ? buildSecretPatch(values.secret_rows, existingSecretKeys) : {}
       const secrets = rowsToDict(values.secret_rows)
       const payload = {
         name: values.name.trim(),
@@ -152,16 +175,11 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
         inject_local_storage: rowsToDict(values.inject_local_storage_rows),
         token_inject: 'none',
         token_storage_key: null,
-        ...(hasSecretRows(values.secret_rows)
-          ? { secrets }
-          : editing
-            ? {}
-            : { secrets: {} }),
       }
       if (editing) {
         return apiJson<UiEnv>(`/api/v1/projects/${pid}/ui-envs/${editing.id}`, {
           method: 'PATCH',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, ...secretPatch }),
         })
       }
       return apiJson<UiEnv>(`/api/v1/projects/${pid}/ui-envs/`, {
@@ -173,6 +191,7 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
       qc.invalidateQueries({ queryKey: ['ui-envs', pid] })
       setOpen(false)
       setEditing(null)
+      setExistingSecretKeys([])
       form.resetFields()
       message.success('已保存')
     },
@@ -201,6 +220,7 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
 
   function openCreate() {
     setEditing(null)
+    setExistingSecretKeys([])
     form.setFieldsValue({
       name: '',
       base_url: 'https://',
@@ -222,13 +242,15 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
 
   function openEdit(row: UiEnv) {
     setEditing(row)
+    const priorKeys = row.secret_keys ?? []
+    setExistingSecretKeys(priorKeys)
     const inject = legacyInjectRows(row)
     form.setFieldsValue({
       name: row.name,
       base_url: row.base_url,
       browsers: row.browsers?.length ? row.browsers : [row.browser || 'chromium'],
       variable_rows: dictToRows(row.variables),
-      secret_rows: [{ key: '', value: '' }],
+      secret_rows: secretRowsForEdit(priorKeys),
       queue_name: row.queue_name || 'ui',
       max_concurrency: row.max_concurrency || 1,
       default_timeout_ms: row.default_timeout_ms || 15000,
@@ -398,11 +420,16 @@ export default function UiEnvList(_props: { embedded?: boolean } = {}) {
             label="密钥变量（加密存储）"
             extra={
               editing
-                ? `已有密钥键：${editing.secret_keys.join(', ') || '无'}；留空则不修改`
+                ? '已有密钥会列出键名；值为空保持原值，输入新值覆盖，点减号删除后保存即移除'
                 : '需配置 SETTINGS_ENCRYPTION_KEY'
             }
           >
-            <TestDataKvList name="secret_rows" addLabel="添加密钥" keyPlaceholder="键" />
+            <TestDataKvList
+              name="secret_rows"
+              addLabel="添加密钥"
+              keyPlaceholder="键"
+              valuePlaceholder={editing ? '留空保持原值' : '值'}
+            />
           </Form.Item>
           <Form.Item
             label="请求头注入"

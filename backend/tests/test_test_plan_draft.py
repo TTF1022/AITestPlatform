@@ -92,6 +92,7 @@ def _add_test_case(project_id: int, requirement_id: int) -> None:
             testcase_models.TestCase(
                 project_id=project_id,
                 requirement_id=requirement_id,
+                case_code="TC-0001",
                 title="登录主路径",
                 overall_expected="登录成功",
             )

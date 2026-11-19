@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
@@ -6,6 +6,9 @@ from app.models.base import Base, TimestampMixin
 
 class TestCase(Base, TimestampMixin):
     __tablename__ = "test_cases"
+    __table_args__ = (
+        UniqueConstraint("project_id", "case_code", name="uq_test_cases_project_case_code"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
@@ -13,6 +16,7 @@ class TestCase(Base, TimestampMixin):
         ForeignKey("requirements.id", ondelete="SET NULL"), nullable=True, index=True
     )
     title: Mapped[str] = mapped_column(String(512))
+    case_code: Mapped[str] = mapped_column(String(32), nullable=False)
     module: Mapped[str | None] = mapped_column(String(128), nullable=True)
     precondition: Mapped[str | None] = mapped_column(Text, nullable=True)
     test_data: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -118,6 +118,7 @@ def test_generate_and_confirm(mock_rag, mock_llm, mock_rq, monkeypatch):
     assert r2.status_code == 201
     saved = r2.json()
     assert len(saved) == 2
+    assert saved[0]["case_code"] == "TC-0001"
     assert saved[0]["title"] == "登录校验"
     assert saved[0]["module"] == "登录"
     assert saved[0]["overall_expected"] == "无法进入系统"
@@ -131,6 +132,7 @@ def test_generate_and_confirm(mock_rag, mock_llm, mock_rq, monkeypatch):
     assert saved[0]["steps"][0]["order"] == 1
     assert saved[0]["steps"][0]["expected"] == "—"
     assert saved[0]["tags_json"] == ["验收:1.2"]
+    assert saved[1]["case_code"] == "TC-0002"
     assert saved[1]["title"] == "无模块"
     assert saved[1]["module"] is None
     assert mock_rq.call_count == 2
@@ -144,7 +146,54 @@ def test_generate_and_confirm(mock_rag, mock_llm, mock_rq, monkeypatch):
         json=body,
     )
     assert duplicate.status_code == 201
-    assert duplicate.json() == []
+    again = duplicate.json()
+    assert [row["title"] for row in again] == ["登录校验", "无模块"]
+    assert [row["case_code"] for row in again] == ["TC-0003", "TC-0004"]
+    listed = client.get(
+        f"/api/v1/projects/{pid}/test-cases/",
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert listed.status_code == 200
+    assert [(row["case_code"], row["title"]) for row in listed.json()["items"]] == [
+        ("TC-0003", "登录校验"),
+        ("TC-0004", "无模块"),
+        ("TC-0001", "登录校验"),
+        ("TC-0002", "无模块"),
+    ]
+
+
+@patch("app.api.ai.ai_generate.enqueue_reindex")
+def test_confirm_keeps_duplicate_titles_in_draft_order(_mock_rq):
+    _user("ai_order", "o")
+    tok = _login("ai_order", "o")
+    pid = _project(tok)
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    saved = client.post(
+        f"/api/v1/projects/{pid}/ai/confirm-testcases",
+        headers=h,
+        json={
+            "cases": [
+                {"title": "A", "overall_expected": "a", "steps": [{"action": "a"}]},
+                {"title": "B", "overall_expected": "b", "steps": [{"action": "b"}]},
+                {"title": "A", "overall_expected": "a2", "steps": [{"action": "c"}]},
+            ]
+        },
+    )
+    assert saved.status_code == 201
+    body = saved.json()
+    assert [(row["case_code"], row["title"]) for row in body] == [
+        ("TC-0001", "A"),
+        ("TC-0002", "B"),
+        ("TC-0003", "A"),
+    ]
+    listed = client.get(f"/api/v1/projects/{pid}/test-cases/", headers=h)
+    assert listed.status_code == 200
+    assert [(row["case_code"], row["title"]) for row in listed.json()["items"]] == [
+        ("TC-0001", "A"),
+        ("TC-0002", "B"),
+        ("TC-0003", "A"),
+    ]
 
 
 def test_llm_options():
@@ -890,3 +939,114 @@ def test_agent_mode_with_drafts_revises_instead_of_analyzing(
     mock_pipeline.assert_not_called()
     mock_llm.assert_not_called()
     assert mock_stream.call_count == 1
+
+
+def test_export_drafts_xlsx_xmind():
+    import io
+    import json
+    import zipfile
+
+    from openpyxl import load_workbook
+
+    _user("ai_exp", "e")
+    tok = _login("ai_exp", "e")
+    pid = _project(tok)
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+    payload = {
+        "cases": [
+            {
+                "title": "登录成功",
+                "module": "登录",
+                "priority": "P0",
+                "case_type": "功能",
+                "overall_expected": "进入首页",
+                "steps": [
+                    {"order": 0, "action": "打开登录页"},
+                    {"order": 1, "action": "输入账号密码", "expected": "表单可提交"},
+                ],
+            },
+            {
+                "title": "空密码",
+                "module": "登录",
+                "priority": "P2",
+                "overall_expected": "提示错误",
+                "steps": [{"order": 0, "action": "提交空密码"}],
+            },
+        ],
+    }
+
+    xlsx = client.post(
+        f"/api/v1/projects/{pid}/ai/export-drafts?format=xlsx",
+        headers=h,
+        json=payload,
+    )
+    assert xlsx.status_code == 200
+    assert xlsx.headers.get("content-disposition", "").endswith('.xlsx"')
+    wb = load_workbook(io.BytesIO(xlsx.content))
+    rows = list(wb.active.iter_rows(values_only=True))
+    assert rows[0][0] == "ID"
+    assert len(rows) == 3
+    assert rows[1][2] == "登录成功"
+    assert "1. 打开登录页" in (rows[1][9] or "")
+
+    xmind = client.post(
+        f"/api/v1/projects/{pid}/ai/export-drafts?format=xmind",
+        headers=h,
+        json=payload,
+    )
+    assert xmind.status_code == 200
+    assert xmind.headers.get("content-disposition", "").endswith('.xmind"')
+    with zipfile.ZipFile(io.BytesIO(xmind.content)) as zf:
+        content = json.loads(zf.read("content.json").decode("utf-8"))
+    titles: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            t = node.get("title")
+            if t:
+                titles.append(t)
+            kids = (node.get("children") or {}).get("attached") or []
+            for k in kids:
+                walk(k)
+
+    root = content[0]["rootTopic"]
+    walk(root)
+    assert "用例草稿" in titles
+    assert "登录成功" in titles
+    assert any(t.startswith("步骤:") for t in titles)
+    assert not any(t.startswith("步骤2:") for t in titles)
+
+    def find_by_title(node, title: str):
+        if not isinstance(node, dict):
+            return None
+        if node.get("title") == title:
+            return node
+        for kid in (node.get("children") or {}).get("attached") or []:
+            found = find_by_title(kid, title)
+            if found is not None:
+                return found
+        return None
+
+    def assert_detail_single_chain(case_node):
+        kids = (case_node.get("children") or {}).get("attached") or []
+        assert len(kids) == 1, "case details should be a single chained branch"
+        cur = kids[0]
+        while True:
+            attached = (cur.get("children") or {}).get("attached") or []
+            if not attached:
+                break
+            assert len(attached) == 1, "detail nodes should link one-by-one"
+            cur = attached[0]
+        assert str(cur.get("title") or "").startswith("总体期望:")
+
+    case_node = find_by_title(root, "登录成功")
+    assert case_node is not None
+    assert_detail_single_chain(case_node)
+
+    empty = client.post(
+        f"/api/v1/projects/{pid}/ai/export-drafts?format=xlsx",
+        headers=h,
+        json={"cases": []},
+    )
+    assert empty.status_code == 422

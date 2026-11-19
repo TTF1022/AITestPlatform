@@ -81,6 +81,7 @@ def test_case_index_text_includes_type_and_precondition():
         db.flush()
         case = TestCase(
             project_id=p.id,
+            case_code="TC-0001",
             title="登录失败",
             case_type="异常",
             precondition="账号已注册",

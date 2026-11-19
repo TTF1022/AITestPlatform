@@ -56,7 +56,63 @@ def test_create_case_with_steps(mock_rq):
     body = r.json()
     assert len(body["steps"]) == 2
     assert body.get("overall_expected") == ""
+    assert body["case_code"] == "TC-0001"
     mock_rq.assert_called_with(pid, "case", body["id"])
+
+
+@patch("app.api.functional.testcases.enqueue_reindex")
+def test_case_code_auto_increment_and_unique(_mock_rq):
+    _user("tc_code", "a")
+    tok = _login("tc_code", "a")
+    pid = _project(tok)
+    client = TestClient(app)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    first = client.post(
+        f"/api/v1/projects/{pid}/test-cases/",
+        headers=h,
+        json={"title": "A", "case_code": "TC-0005", "steps": []},
+    )
+    assert first.status_code == 201
+    assert first.json()["case_code"] == "TC-0005"
+
+    second = client.post(
+        f"/api/v1/projects/{pid}/test-cases/",
+        headers=h,
+        json={"title": "B", "steps": []},
+    )
+    assert second.status_code == 201
+    assert second.json()["case_code"] == "TC-0006"
+    second_id = second.json()["id"]
+
+    conflict = client.patch(
+        f"/api/v1/projects/{pid}/test-cases/{second_id}",
+        headers=h,
+        json={"case_code": "tc-0005"},
+    )
+    assert conflict.status_code == 400
+
+    blank = client.patch(
+        f"/api/v1/projects/{pid}/test-cases/{second_id}",
+        headers=h,
+        json={"case_code": "  "},
+    )
+    assert blank.status_code == 400
+
+    renamed = client.patch(
+        f"/api/v1/projects/{pid}/test-cases/{second_id}",
+        headers=h,
+        json={"case_code": "LOGIN-1"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["case_code"] == "LOGIN-1"
+
+    found = client.get(
+        f"/api/v1/projects/{pid}/test-cases/?search=LOGIN-1",
+        headers=h,
+    )
+    assert found.status_code == 200
+    assert [row["id"] for row in found.json()["items"]] == [second_id]
 
 
 def test_overall_expected_create_get_patch():
@@ -571,9 +627,11 @@ def test_export_xlsx_xmind_respects_filters(mock_rq):
     wb = load_workbook(io.BytesIO(xlsx.content))
     rows = list(wb.active.iter_rows(values_only=True))
     assert rows[0][0] == "ID"
+    assert rows[0][1] == "用例编码"
     data_rows = rows[1:]
     assert len(data_rows) == 1
-    assert data_rows[0][1] == "Keep Me"
+    assert data_rows[0][1] == "TC-0001"
+    assert data_rows[0][2] == "Keep Me"
 
     xmind = client.get(
         f"/api/v1/projects/{pid}/test-cases/export?format=xmind&module=A",
@@ -594,9 +652,36 @@ def test_export_xlsx_xmind_respects_filters(mock_rq):
             for k in kids:
                 walk(k)
 
-    walk(content[0]["rootTopic"])
+    root = content[0]["rootTopic"]
+    walk(root)
     assert "Keep Me" in titles
+    assert "用例编码: TC-0001" in titles
     assert "Skip Me" not in titles
+
+    def find_by_title(node, title: str):
+        if not isinstance(node, dict):
+            return None
+        if node.get("title") == title:
+            return node
+        for kid in (node.get("children") or {}).get("attached") or []:
+            found = find_by_title(kid, title)
+            if found is not None:
+                return found
+        return None
+
+    case_node = find_by_title(root, "Keep Me")
+    assert case_node is not None
+    kids = (case_node.get("children") or {}).get("attached") or []
+    assert len(kids) == 1
+    first = kids[0]
+    assert str(first.get("title") or "").startswith("用例编码:")
+    cur = first
+    while (cur.get("children") or {}).get("attached"):
+        attached = cur["children"]["attached"]
+        assert len(attached) == 1
+        cur = attached[0]
+    assert str(cur.get("title") or "").startswith("总体期望:")
+    assert any(t.startswith("步骤:") for t in titles)
 
     empty = client.get(
         f"/api/v1/projects/{pid}/test-cases/export?format=xlsx&module=NoSuch",

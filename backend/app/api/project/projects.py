@@ -1,6 +1,7 @@
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.deps import get_current_user, get_db, require_project_role
@@ -17,6 +18,7 @@ from app.user_messages import (
 from app.models.knowledge.knowledge_library import KnowledgeLibrary
 from app.models.project.project import Project, ProjectMember
 from app.models.identity.user import User
+from app.schemas.page import Page
 from app.schemas.project.project import (
     MemberAdd,
     MemberOut,
@@ -31,6 +33,12 @@ from app.services.file_storage import remove_project_upload_dir
 log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+def _clamp_pagination(page: int, page_size: int) -> tuple[int, int]:
+    ps = min(max(page_size, 1), 100)
+    p = max(page, 1)
+    return p, ps
 
 
 def _admin_count(db: Session, project_id: int) -> int:
@@ -89,19 +97,36 @@ def create_project(
     return p
 
 
-@router.get("/", response_model=list[ProjectListItemOut])
+@router.get("/", response_model=Page[ProjectListItemOut])
 def list_projects(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> list[ProjectListItemOut]:
-    rows = (
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: str | None = Query(None, max_length=256),
+) -> Page[ProjectListItemOut]:
+    p, ps = _clamp_pagination(page, page_size)
+    q = (
         db.query(Project, ProjectMember.role)
         .join(ProjectMember, ProjectMember.project_id == Project.id)
         .filter(ProjectMember.user_id == user.id)
-        .order_by(Project.id.desc())
+    )
+    if search and search.strip():
+        pat = f"%{search.strip()}%"
+        q = q.filter(or_(Project.name.like(pat), Project.description.like(pat)))
+    total = q.count()
+    rows = (
+        q.order_by(Project.id.desc())
+        .offset((p - 1) * ps)
+        .limit(ps)
         .all()
     )
-    return [_project_list_item(project, role) for project, role in rows]
+    return Page[ProjectListItemOut](
+        items=[_project_list_item(project, role) for project, role in rows],
+        total=total,
+        page=p,
+        page_size=ps,
+    )
 
 
 @router.get("/{project_id}", response_model=ProjectOut)

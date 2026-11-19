@@ -63,6 +63,9 @@ def build_text_for_source(db: Session, project_id: int, source_type: str, source
         if c is None:
             return ""
         lines = [c.title]
+        case_code = (c.case_code or "").strip()
+        if case_code:
+            lines.append(f"编码: {case_code}")
         case_type = (c.case_type or "").strip()
         if case_type:
             lines.append(f"类型: {case_type}")

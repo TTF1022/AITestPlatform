@@ -39,8 +39,10 @@ def test_create_project_and_list_and_get():
 
     r2 = client.get("/api/v1/projects/", headers={"Authorization": f"Bearer {token}"})
     assert r2.status_code == 200
-    assert len(r2.json()) == 1
-    assert r2.json()[0]["my_role"] == "admin"
+    body = r2.json()
+    assert body["total"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["my_role"] == "admin"
 
     r3 = client.get(f"/api/v1/projects/{pid}", headers={"Authorization": f"Bearer {token}"})
     assert r3.status_code == 200
@@ -175,7 +177,7 @@ def test_admin_can_delete_project():
 
     r_list = client.get("/api/v1/projects/", headers={"Authorization": f"Bearer {tok}"})
     assert r_list.status_code == 200
-    assert r_list.json() == []
+    assert r_list.json() == {"items": [], "total": 0, "page": 1, "page_size": 20}
 
     r_get = client.get(f"/api/v1/projects/{pid}", headers={"Authorization": f"Bearer {tok}"})
     assert r_get.status_code == 404
@@ -220,10 +222,54 @@ def test_viewer_cannot_delete_project():
     view_tok = _login("del_viewer", "v")
     r_list = client.get("/api/v1/projects/", headers={"Authorization": f"Bearer {view_tok}"})
     assert r_list.status_code == 200
-    assert r_list.json()[0]["my_role"] == "viewer"
+    assert r_list.json()["items"][0]["my_role"] == "viewer"
 
     r_del = client.delete(
         f"/api/v1/projects/{pid}",
         headers={"Authorization": f"Bearer {view_tok}"},
     )
     assert r_del.status_code == 403
+
+
+def test_list_projects_search_and_pagination():
+    db = TestingSessionLocal()
+    try:
+        db.add(
+            User(
+                username="pager",
+                password_hash=auth_service.hash_password("p"),
+                is_active=True,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    tok = _login("pager", "p")
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {tok}"}
+    for i in range(3):
+        client.post(
+            "/api/v1/projects/",
+            headers=headers,
+            json={"name": f"Alpha-{i}", "description": "foo"},
+        )
+    client.post(
+        "/api/v1/projects/",
+        headers=headers,
+        json={"name": "Beta-only", "description": "bar"},
+    )
+
+    p1 = client.get("/api/v1/projects/?page=1&page_size=2", headers=headers)
+    assert p1.status_code == 200
+    assert p1.json()["total"] == 4
+    assert len(p1.json()["items"]) == 2
+
+    sr = client.get("/api/v1/projects/?search=Beta", headers=headers)
+    assert sr.status_code == 200
+    assert sr.json()["total"] == 1
+    assert sr.json()["items"][0]["name"] == "Beta-only"
+
+    sd = client.get("/api/v1/projects/?search=bar", headers=headers)
+    assert sd.status_code == 200
+    assert sd.json()["total"] == 1

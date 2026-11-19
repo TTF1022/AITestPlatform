@@ -11,6 +11,7 @@ import {
   Space,
   Spin,
   Table,
+  Tooltip,
 } from 'antd'
 import type { MenuProps } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
@@ -26,6 +27,7 @@ import {
   TEST_CASE_STATUS_OPTIONS,
 } from '../constants/workflow'
 import { apiFetch, apiJson, ApiError } from '../api/client'
+import { downloadExport } from '../utils/exportDownload'
 import { formatBeijing } from '../utils/datetime'
 import ListViewToggle, { useListViewMode } from '../components/ListViewToggle'
 import {
@@ -37,6 +39,7 @@ import {
   type Kv,
 } from '../components/TestDataVariables'
 import { STEPS_EXPECTED_PLACEHOLDER } from '../constants/testcase'
+import { formatStepsText } from '../utils/formatStepsText'
 import { useTableScrollY } from '../hooks/useTableScrollY'
 import PageBanner from './PageBanner'
 import TestCaseAutomateModal from './TestCaseAutomateModal'
@@ -53,6 +56,7 @@ type TestCase = {
   project_id: number
   requirement_id: number | null
   title: string
+  case_code: string
   module: string | null
   precondition: string | null
   test_data: string | null
@@ -123,55 +127,12 @@ function exportUrl(pid: number, format: 'xlsx' | 'xmind', filters: CaseListFilte
   return `/api/v1/projects/${pid}/test-cases/export?${sp.toString()}`
 }
 
-async function downloadExport(path: string, fallbackName: string) {
-  const res = await apiFetch(path)
-  if (!res.ok) {
-    const text = await res.text()
-    let data: unknown = text
-    try {
-      data = text ? JSON.parse(text) : null
-    } catch {
-      /* keep text */
-    }
-    throw new ApiError(res.status, data)
-  }
-  const blob = await res.blob()
-  const cd = res.headers.get('Content-Disposition') || ''
-  const m = /filename="?([^";]+)"?/i.exec(cd)
-  const filename = m?.[1] || fallbackName
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
-}
-
 function errText(ex: unknown): string {
   if (ex instanceof ApiError && typeof ex.body === 'object' && ex.body !== null) {
     const b = ex.body as { message?: string }
     return b.message ?? `请求失败 (${ex.status})`
   }
   return '请求失败'
-}
-
-type StepLike = { order: number; action: string; expected: string }
-
-function stepsToText(steps: StepLike[]): string {
-  const sorted = [...steps].sort((a, b) => a.order - b.order)
-  if (sorted.length === 0) return ''
-  if (sorted.length === 1 && sorted[0].expected === STEPS_EXPECTED_PLACEHOLDER) {
-    return sorted[0].action
-  }
-  return sorted
-    .map((s, i) => {
-      const n = i + 1
-      if (s.expected && s.expected !== STEPS_EXPECTED_PLACEHOLDER) {
-        return `${n}. ${s.action}\n   期望：${s.expected}`
-      }
-      return `${n}. ${s.action}`
-    })
-    .join('\n\n')
 }
 
 function textToSteps(text: string): { order: number; action: string; expected: string }[] {
@@ -184,6 +145,7 @@ type ReqBrief = { id: number; title: string }
 
 type CaseFormValues = {
   title: string
+  case_code?: string
   module?: string
   precondition?: string
   variable_rows?: Kv[]
@@ -307,6 +269,7 @@ export default function TestCaseList() {
     try {
       await downloadExport(
         exportUrl(pid, format, listFilters),
+        { method: 'GET' },
         `test-cases-${pid}.${format}`,
       )
       message.success(format === 'xlsx' ? '已导出 Excel' : '已导出 XMind')
@@ -358,6 +321,7 @@ export default function TestCaseList() {
         method: 'POST',
         body: JSON.stringify({
           title: values.title,
+          case_code: values.case_code?.trim() || null,
           module: values.module?.trim() || null,
           precondition: values.precondition?.trim() || null,
           variables,
@@ -388,6 +352,7 @@ export default function TestCaseList() {
         method: 'PATCH',
         body: JSON.stringify({
           title: values.title,
+          case_code: values.case_code?.trim() || null,
           module: values.module?.trim() || null,
           precondition: values.precondition?.trim() || null,
           variables,
@@ -463,6 +428,7 @@ export default function TestCaseList() {
     setEditing(null)
     form.setFieldsValue({
       title: '',
+      case_code: '',
       module: '',
       precondition: '',
       variable_rows: [{ key: '', value: '' }],
@@ -480,6 +446,7 @@ export default function TestCaseList() {
     setEditing(c)
     form.setFieldsValue({
       title: c.title,
+      case_code: c.case_code ?? '',
       module: c.module ?? '',
       precondition: c.precondition ?? '',
       variable_rows: caseVariableRows(c),
@@ -488,7 +455,7 @@ export default function TestCaseList() {
       status: c.status,
       priority: priorityToForm(c.priority),
       requirement_id: c.requirement_id ?? undefined,
-      steps_text: stepsToText(c.steps),
+      steps_text: formatStepsText(c.steps),
     })
     setModalOpen(true)
   }
@@ -554,9 +521,21 @@ export default function TestCaseList() {
 
   const columns: ColumnsType<TestCase> = [
     {
+      title: '编码',
+      dataIndex: 'case_code',
+      width: 110,
+      ellipsis: true,
+    },
+    {
       title: '标题',
       dataIndex: 'title',
-      ellipsis: true,
+      width: 280,
+      ellipsis: { showTitle: false },
+      render: (title: string) => (
+        <Tooltip placement="topLeft" title={title}>
+          {title}
+        </Tooltip>
+      ),
     },
     {
       title: '状态',
@@ -651,7 +630,7 @@ export default function TestCaseList() {
         <Space wrap>
           <Input.Search
             allowClear
-            placeholder="搜索标题"
+            placeholder="搜索标题或编码"
             style={{ width: 240 }}
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
@@ -754,7 +733,7 @@ export default function TestCaseList() {
                 setPage(pg.current ?? 1)
                 setPageSize(pg.pageSize ?? 20)
               }}
-              scroll={{ y: scrollY }}
+              scroll={{ x: 'max-content', y: scrollY }}
             />
           </div>
         ) : (
@@ -765,8 +744,8 @@ export default function TestCaseList() {
               <div className="list-card-grid">
                 {items.map((r) => (
                   <article key={r.id} className="list-card">
-                    <h3 className="list-card-title" title={r.title}>
-                      {r.title}
+                    <h3 className="list-card-title testcase-card-title" title={r.title}>
+                      {r.case_code ? `${r.case_code} ${r.title}` : r.title}
                     </h3>
                     <div className="list-card-meta">
                       <span>{labelForTestCaseStatus(r.status)}</span>
@@ -854,6 +833,13 @@ export default function TestCaseList() {
         <Form form={form} layout="vertical" size="middle">
           <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
             <Input maxLength={512} />
+          </Form.Item>
+          <Form.Item
+            name="case_code"
+            label="用例编码"
+            extra={editing ? '项目内不可重复' : '留空则自动生成，项目内不可重复'}
+          >
+            <Input maxLength={32} placeholder="例如 TC-0001" />
           </Form.Item>
           <Form.Item name="status" label="状态" rules={[{ required: true, message: '请选择状态' }]}>
             <Select options={caseStatusSelectOptions} placeholder="请选择" />

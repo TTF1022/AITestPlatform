@@ -3,6 +3,7 @@ import {
   BookOutlined,
   DeleteOutlined,
   FileTextOutlined,
+  DownloadOutlined,
   ImportOutlined,
   NodeIndexOutlined,
   SendOutlined,
@@ -14,6 +15,7 @@ import {
   App,
   Button,
   Checkbox,
+  Dropdown,
   Input,
   Modal,
   Pagination,
@@ -27,6 +29,7 @@ import {
   Tooltip,
   Typography,
 } from 'antd'
+import type { MenuProps } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -41,7 +44,8 @@ import {
 import AgentSessionHistory, {
   type AgentSessionSummary,
 } from '../components/AgentSessionHistory'
-import ListViewToggle, { useListViewMode } from '../components/ListViewToggle'
+import DraftMindMap from '../components/DraftMindMap'
+import DraftViewToggle, { useDraftViewMode } from '../components/DraftViewToggle'
 import { VariablesTags } from '../components/TestDataVariables'
 import {
   CASE_REVIEW_DIMENSIONS,
@@ -52,6 +56,11 @@ import {
 } from '../constants/caseReviewDims'
 import { STEPS_EXPECTED_PLACEHOLDER } from '../constants/testcase'
 import { useTableScrollY } from '../hooks/useTableScrollY'
+import { downloadExport } from '../utils/exportDownload'
+import {
+  readAgentLastSessionId,
+  writeAgentLastSessionId,
+} from '../utils/agentLastSession'
 import PageBanner from './PageBanner'
 import {
   buildCaseChanges,
@@ -168,8 +177,10 @@ type FormPrefs = {
   generateMode?: 'fast' | 'agent'
 }
 
+const LAST_SESSION_PREFIX = 'ai-generate'
+
 const WELCOME =
-  '你好，我是用例生成助手。\n\n1. 点击输入框下方图标选择需求文档、知识库、大模型，并可开启多维用例评审\n2. 用自然语言描述要测的范围（可不填，将按所选需求/知识库生成）\n3. 生成后可继续对话修改：改优先级、补异常、删某条等，左侧草稿会整表更新\n4. 确认后才会写入项目用例'
+  '你好，我是用例生成助手。\n\n1. 点击输入框下方图标选择需求文档、知识库、大模型，并可开启多维用例评审\n2. 用自然语言描述要测的范围（可不填，将按所选需求/知识库生成）\n3. 生成后可继续对话修改：改优先级、补异常、删某条等，左侧草稿会整表更新\n4. 确认后才会写入项目用例；写入后草稿仍保留在本会话，删除会话后才会清空'
 
 const REVIEW_REVISE_PROMPT =
   '请根据评审问题修改用例：补缺失、改写含糊步骤和预期、合并重复。未点名的用例保持原样。'
@@ -482,6 +493,7 @@ export default function AiGenerate() {
   const [stepsModalCase, setStepsModalCase] = useState<GeneratedCase | null>(null)
   const [busy, setBusy] = useState(false)
   const [reqPopoverOpen, setReqPopoverOpen] = useState(false)
+  const [reqFilter, setReqFilter] = useState('')
   const [libPopoverOpen, setLibPopoverOpen] = useState(false)
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false)
   const [reviewPopoverOpen, setReviewPopoverOpen] = useState(false)
@@ -489,25 +501,49 @@ export default function AiGenerate() {
   const [sessionId, setSessionId] = useState<number | null>(null)
   const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [sessionReady, setSessionReady] = useState(false)
   const { collapsed: chatCollapsed, toggleCollapsed: toggleChatCollapsed } = useAgentChatCollapsed(
     Number.isFinite(pid) ? `ai-generate-chat-collapsed:${pid}` : 'ai-generate-chat-collapsed',
   )
   const { containerRef: draftTableRef, scrollY: draftScrollY } = useTableScrollY(80)
-  const [draftViewMode, setDraftViewMode] = useListViewMode('list-view:ai-generate-drafts')
+  const [draftViewMode, setDraftViewMode] = useDraftViewMode()
   const [gridPage, setGridPage] = useState(1)
   const [gridPageSize, setGridPageSize] = useState(10)
   const [proposal, setProposal] = useState<CaseProposal | null>(null)
   const [resultTab, setResultTab] = useState('drafts')
+  const [exportingDrafts, setExportingDrafts] = useState(false)
 
   const chatEndRef = useRef<HTMLDivElement>(null)
   const sessionIdRef = useRef<number | null>(null)
+  const fetchGenRef = useRef(0)
+  const chatMessagesRef = useRef<ChatMsg[]>([])
+  const generatedCasesRef = useRef<GeneratedCase[]>([])
+  const agentArtifactsRef = useRef<AgentArtifacts | null>(null)
   const pinnedRequirementRef = useRef<string | undefined>(
     requirementFromUrlOk ? requirementFromUrl : undefined,
   )
+  const sessionPrefsPersistSkipRef = useRef(true)
 
   useEffect(() => {
     sessionIdRef.current = sessionId
   }, [sessionId])
+
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages
+  }, [chatMessages])
+
+  useEffect(() => {
+    generatedCasesRef.current = generatedCases
+  }, [generatedCases])
+
+  useEffect(() => {
+    agentArtifactsRef.current = agentArtifacts
+  }, [agentArtifacts])
+
+  useEffect(() => {
+    if (!Number.isFinite(pid) || sessionId == null) return
+    writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, sessionId)
+  }, [pid, sessionId])
 
   const llmOpts = useQuery({
     queryKey: ['ai', 'llm-options', pid],
@@ -572,6 +608,7 @@ export default function AiGenerate() {
   }
 
   function applySession(s: AiSessionOut) {
+    sessionIdRef.current = s.id
     setSessionId(s.id)
     setChatMessages(
       (s.messages ?? []).map((m) => ({
@@ -601,18 +638,24 @@ export default function AiGenerate() {
     const sessionModel = (s.llm_model || '').trim()
     const allowed = llmOpts.data?.models ?? []
     if (sessionModel && allowed.includes(sessionModel)) setLlmModel(sessionModel)
+    if (Number.isFinite(pid)) {
+      writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, s.id)
+    }
   }
 
   async function persistSession(opts?: {
     messages?: ChatMsg[]
     drafts?: GeneratedCase[]
     artifacts?: AgentArtifacts | null
+    silent?: boolean
   }) {
     const sid = sessionIdRef.current
     if (!sid || !Number.isFinite(pid)) return
-    const messages = opts?.messages ?? chatMessages
-    const drafts = opts?.drafts ?? generatedCases
-    const artifacts = opts?.artifacts === undefined ? agentArtifacts : opts.artifacts
+    const messages = opts?.messages ?? chatMessagesRef.current
+    const drafts = opts?.drafts ?? generatedCasesRef.current
+    const artifacts =
+      opts?.artifacts === undefined ? agentArtifactsRef.current : opts.artifacts
+    if (opts?.messages) chatMessagesRef.current = opts.messages
     try {
       const updated = await apiJson<AiSessionOut>(`/api/v1/projects/${pid}/ai/sessions/${sid}`, {
         method: 'PUT',
@@ -640,53 +683,92 @@ export default function AiGenerate() {
           ...next,
         ]
       })
-    } catch {
-      // persistence best-effort; chat already succeeded
+    } catch (e) {
+      if (!opts?.silent) {
+        message.warning(errText(e) || '会话保存失败，刷新后可能丢失未同步内容')
+      }
     }
   }
 
   useEffect(() => {
+    sessionPrefsPersistSkipRef.current = true
+  }, [pid])
+
+  useEffect(() => {
     if (!Number.isFinite(pid)) return
-    let cancelled = false
+    const gen = ++fetchGenRef.current
+    setSessionReady(false)
+    setHistoryLoading(true)
     ;(async () => {
-      setHistoryLoading(true)
       try {
         const list = await apiJson<AgentSessionSummary[]>(`/api/v1/projects/${pid}/ai/sessions`)
-        if (cancelled) return
+        if (gen !== fetchGenRef.current) return
         setSessionList(list)
-        if (list.length === 0) {
+
+        const saved = readAgentLastSessionId(LAST_SESSION_PREFIX, pid)
+        const fallbackId = list[0]?.id ?? null
+        const candidates = [
+          ...(saved != null ? [saved] : []),
+          ...(fallbackId != null && fallbackId !== saved ? [fallbackId] : []),
+        ]
+
+        let loaded = false
+        for (const targetId of candidates) {
+          if (gen !== fetchGenRef.current) return
+          try {
+            const s = await apiJson<AiSessionOut>(
+              `/api/v1/projects/${pid}/ai/sessions/${targetId}`,
+            )
+            if (gen !== fetchGenRef.current) return
+            applySession(s)
+            loaded = true
+            break
+          } catch {
+            if (saved === targetId) {
+              writeAgentLastSessionId(LAST_SESSION_PREFIX, pid, null)
+            }
+          }
+        }
+
+        if (!loaded && list.length === 0) {
           const created = await apiJson<AiSessionOut>(`/api/v1/projects/${pid}/ai/sessions`, {
             method: 'POST',
           })
-          if (cancelled) return
+          if (gen !== fetchGenRef.current) return
           applySession(created)
           const again = await apiJson<AgentSessionSummary[]>(
             `/api/v1/projects/${pid}/ai/sessions`,
           )
-          if (!cancelled) setSessionList(again)
-        } else {
-          const latest = await apiJson<AiSessionOut>(
-            `/api/v1/projects/${pid}/ai/sessions/${list[0].id}`,
-          )
-          if (cancelled) return
-          applySession(latest)
+          if (gen === fetchGenRef.current) setSessionList(again)
         }
+
+        if (gen !== fetchGenRef.current) return
         const pinned = pinnedRequirementRef.current
         if (pinned) {
           setRequirementId(pinned)
           pinnedRequirementRef.current = undefined
         }
       } catch (e) {
-        if (!cancelled) message.error(errText(e))
+        if (gen === fetchGenRef.current) message.error(errText(e))
       } finally {
-        if (!cancelled) setHistoryLoading(false)
+        if (gen === fetchGenRef.current) {
+          setHistoryLoading(false)
+          setSessionReady(true)
+        }
       }
     })()
-    return () => {
-      cancelled = true
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- bootstrap per project
   }, [pid])
+
+  useEffect(() => {
+    if (!sessionReady || !sessionIdRef.current || !Number.isFinite(pid)) return
+    if (sessionPrefsPersistSkipRef.current) {
+      sessionPrefsPersistSkipRef.current = false
+      return
+    }
+    void persistSession({ silent: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- persist session prefs when selections change
+  }, [sessionReady, requirementId, knowledgeLibraryId, resolvedLlmModel, generateMode, pid])
 
   const started = chatMessages.length > 0
   const canStart = !started && !busy
@@ -803,6 +885,10 @@ export default function AiGenerate() {
     setExecutionLogs([])
     setPendingUser(text || null)
     setInput('')
+
+    if (!isResume && text) {
+      void persistSession({ messages: nextMessages, silent: true })
+    }
 
     const body: Record<string, unknown> = {
       generate_mode: generateMode,
@@ -1242,7 +1328,9 @@ export default function AiGenerate() {
   }
 
   function partitionWritableIndices(indices: number[]) {
-    const unique = [...new Set(indices)].filter((i) => i >= 0 && i < generatedCases.length)
+    const unique = [...new Set(indices)]
+      .filter((i) => i >= 0 && i < generatedCases.length)
+      .sort((a, b) => a - b)
     const valid: number[] = []
     let noSteps = 0
     let noExpected = 0
@@ -1303,14 +1391,8 @@ export default function AiGenerate() {
         method: 'POST',
         body: JSON.stringify(body),
       })
-      const duplicateCount = valid.length - saved.length
       message.success(`已写入 ${saved.length} 条用例`)
-      if (duplicateCount > 0) message.info(`已跳过 ${duplicateCount} 条重复用例`)
-      const removeSet = new Set(valid)
-      const nextDrafts = generatedCases.filter((_, i) => !removeSet.has(i))
-      setGeneratedCases(nextDrafts)
       setSelectedRowKeys([])
-      await persistSession({ drafts: nextDrafts })
       qc.invalidateQueries({ queryKey: ['testcases', pid] })
     } catch (e) {
       message.error(errText(e))
@@ -1337,6 +1419,32 @@ export default function AiGenerate() {
     void writeCases(indices, 'batch')
   }
 
+  async function handleExportDrafts(format: 'xlsx' | 'xmind') {
+    if (!Number.isFinite(pid) || exportingDrafts || generatedCases.length === 0) return
+    setExportingDrafts(true)
+    try {
+      await downloadExport(
+        `/api/v1/projects/${pid}/ai/export-drafts?format=${format}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cases: generatedCases }),
+        },
+        `ai-drafts-${pid}.${format}`,
+      )
+      message.success(format === 'xlsx' ? '已导出 Excel' : '已导出 XMind')
+    } catch (e) {
+      message.error(errText(e))
+    } finally {
+      setExportingDrafts(false)
+    }
+  }
+
+  const draftExportMenuItems: MenuProps['items'] = [
+    { key: 'xlsx', label: '导出 Excel' },
+    { key: 'xmind', label: '导出 XMind' },
+  ]
+
   if (!Number.isFinite(pid)) {
     return <p className="error">无效项目</p>
   }
@@ -1350,10 +1458,14 @@ export default function AiGenerate() {
     (l) => String(l.id) === knowledgeLibraryId,
   )
 
-  const requirementOptions = (requirementsQuery.data?.items ?? []).map((r) => ({
-    value: String(r.id),
-    label: `${r.id} · ${r.title}`,
-  }))
+  const filteredRequirements = useMemo(() => {
+    const q = reqFilter.trim().toLowerCase()
+    const items = requirementsQuery.data?.items ?? []
+    if (!q) return items
+    return items.filter(
+      (r) => r.title.toLowerCase().includes(q) || String(r.id).includes(q),
+    )
+  }, [requirementsQuery.data, reqFilter])
 
   const libraryOptions = (librariesQuery.data ?? []).map((lib) => ({
     value: String(lib.id),
@@ -1474,22 +1586,65 @@ export default function AiGenerate() {
       <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
         需求文档（可选）
       </Typography.Text>
-      <Select
+      <Input
+        size="small"
         allowClear
-        showSearch
-        optionFilterProp="label"
-        placeholder="不关联需求"
-        value={requirementId}
-        loading={requirementsQuery.isLoading}
-        options={requirementOptions}
-        onChange={(v) => {
-          setRequirementId(v)
-          setReqPopoverOpen(false)
-        }}
-        style={{ width: '100%' }}
+        placeholder="搜索需求标题或 ID"
+        value={reqFilter}
+        onChange={(e) => setReqFilter(e.target.value)}
         disabled={busy}
-        getPopupContainer={(n) => n.parentElement ?? document.body}
+        style={{ marginBottom: 8 }}
       />
+      <div className="api-scenario-agent-picker-list">
+        <Space direction="vertical" style={{ width: '100%' }} size={4}>
+          <Button
+            size="small"
+            type={!requirementId ? 'primary' : 'default'}
+            block
+            disabled={busy}
+            onClick={() => {
+              setRequirementId(undefined)
+              setReqPopoverOpen(false)
+            }}
+          >
+            不关联需求
+          </Button>
+          {requirementsQuery.isLoading ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              加载中…
+            </Typography.Text>
+          ) : (
+            filteredRequirements.map((r) => {
+              const id = String(r.id)
+              const selected = requirementId === id
+              const label = `${r.id} · ${r.title}`
+              return (
+                <Button
+                  key={r.id}
+                  size="small"
+                  type={selected ? 'primary' : 'default'}
+                  block
+                  disabled={busy}
+                  className="api-scenario-agent-picker-item"
+                  onClick={() => {
+                    setRequirementId(id)
+                    setReqPopoverOpen(false)
+                  }}
+                >
+                  <span className="api-scenario-agent-picker-item-title" title={label}>
+                    {label}
+                  </span>
+                </Button>
+              )
+            })
+          )}
+          {!requirementsQuery.isLoading && filteredRequirements.length === 0 && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              无匹配需求
+            </Typography.Text>
+          )}
+        </Space>
+      </div>
     </div>
   )
 
@@ -1834,7 +1989,7 @@ export default function AiGenerate() {
             </Space>
           </div>
           <p className="field-hint" style={{ marginTop: 0 }}>
-            对话生成后可在此预览；继续对话会更新整表；确认写入后才会进项目。
+            对话生成后可在此预览；继续对话会更新整表；确认写入后才会进项目；写入后草稿仍保留，删除会话后才会清空。
           </p>
           {generateMode === 'agent' && testPoints.length > 0 && generatedCases.length === 0 ? (
             <div className="ai-generate-test-points-panel">
@@ -1984,9 +2139,36 @@ export default function AiGenerate() {
                 children: (
                   <div className={`ai-generate-drafts-body is-${draftViewMode}`}>
                     <div className="ai-generate-drafts-toolbar">
-                      <ListViewToggle value={draftViewMode} onChange={setDraftViewMode} />
+                      <Dropdown
+                        menu={{
+                          items: draftExportMenuItems,
+                          onClick: ({ key }) => {
+                            if (key === 'xlsx' || key === 'xmind') {
+                              void handleExportDrafts(key)
+                            }
+                          },
+                        }}
+                        trigger={['click']}
+                        disabled={generatedCases.length === 0}
+                      >
+                        <Button
+                          size="small"
+                          icon={<DownloadOutlined />}
+                          loading={exportingDrafts}
+                          disabled={generatedCases.length === 0}
+                        >
+                          导出
+                        </Button>
+                      </Dropdown>
+                      <DraftViewToggle value={draftViewMode} onChange={setDraftViewMode} />
                     </div>
-                    {draftViewMode === 'table' ? (
+                    {draftViewMode === 'mindmap' ? (
+                      <DraftMindMap
+                        cases={generatedCases}
+                        empty={draftEmpty}
+                        onCaseClick={(row) => setStepsModalCase(row)}
+                      />
+                    ) : draftViewMode === 'table' ? (
                       <div className="api-scenario-agent-plan-table" ref={draftTableRef}>
                         <Table<GeneratedCase>
                           rowKey={(record) => `case-${generatedCases.indexOf(record)}`}
@@ -2331,7 +2513,10 @@ export default function AiGenerate() {
                   content={reqPicker}
                   trigger="click"
                   open={reqPopoverOpen}
-                  onOpenChange={setReqPopoverOpen}
+                  onOpenChange={(open) => {
+                    setReqPopoverOpen(open)
+                    if (open) setReqFilter('')
+                  }}
                   placement="topLeft"
                   overlayClassName="api-scenario-agent-popover"
                 >

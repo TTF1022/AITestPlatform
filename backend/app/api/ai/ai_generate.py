@@ -4,8 +4,8 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import APIRouter, Depends
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.functional.testcases import _case_to_out
@@ -17,6 +17,7 @@ from app.models.functional.testcase import TestCase, TestCaseStep
 from app.models.identity.user import User
 from app.schemas.ai.ai_gen import (
     AiConfirmRequest,
+    AiDraftExportRequest,
     AiGenerateRequest,
     AiGenerateResponse,
     ChatMessage,
@@ -47,6 +48,12 @@ from app.services.functional.requirement_content import (
     usable_requirement_text,
 )
 from app.services.functional.test_data_vars import parse_test_data_text
+from app.services.functional.testcase_code import allocate_case_codes
+from app.services.functional.testcase_export import (
+    build_xlsx_bytes_from_generated,
+    build_xmind_bytes_from_generated,
+)
+from app.services.functional.testcase_query import EXPORT_CASE_LIMIT
 from app.tasks.knowledge.reindex_entity import enqueue_reindex
 from app.user_messages import (
     LLM_MODEL_NOT_CONFIGURED,
@@ -780,6 +787,32 @@ def generate_testcases(
     )
 
 
+@router.post("/export-drafts")
+def export_drafts(
+    project_id: int,
+    body: AiDraftExportRequest,
+    format: str = Query("xlsx", pattern="^(xlsx|xmind)$"),
+    _: ProjectMember = Depends(require_project_role("viewer")),
+) -> Response:
+    if len(body.cases) > EXPORT_CASE_LIMIT:
+        raise AppError("bad_request", f"导出条数不能超过 {EXPORT_CASE_LIMIT}", status_code=400)
+    if format == "xmind":
+        content = build_xmind_bytes_from_generated(body.cases)
+        ext = "xmind"
+        media = "application/vnd.xmind.workbook"
+    else:
+        content = build_xlsx_bytes_from_generated(body.cases)
+        ext = "xlsx"
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(
+        content=content,
+        media_type=media,
+        headers={
+            "Content-Disposition": f'attachment; filename="ai-drafts-{project_id}.{ext}"'
+        },
+    )
+
+
 @router.post("/confirm-testcases", response_model=list[TestCaseOut], status_code=201)
 def confirm_testcases(
     project_id: int,
@@ -789,24 +822,10 @@ def confirm_testcases(
     user: User = Depends(get_current_user),
 ) -> list[TestCaseOut]:
     _validate_requirement_project(db, project_id, body.requirement_id)
-    new_ids: list[int] = []
-    requirement_filter = (
-        TestCase.requirement_id == body.requirement_id
-        if body.requirement_id is not None
-        else TestCase.requirement_id.is_(None)
-    )
-    rows = (
-        db.query(TestCase.title)
-        .filter(TestCase.project_id == project_id, requirement_filter)
-        .all()
-    )
-    existing_titles = {str(row[0]).strip().casefold() for row in rows}
-    batch_titles: set[str] = set()
-    for gc in body.cases:
-        title_key = gc.title.strip().casefold()
-        if title_key in existing_titles or title_key in batch_titles:
-            continue
-        batch_titles.add(title_key)
+    # Codes follow draft order. Insert last-to-first so id-desc lists show that order.
+    codes = allocate_case_codes(db, project_id, len(body.cases))
+    inserted: list[TestCase] = []
+    for gc, case_code in reversed(list(zip(body.cases, codes, strict=True))):
         td = clean_precondition(gc.test_data)
         parsed_vars = parse_test_data_text(td)
         priority_match = re.search(r"\bP([0-4])\b", (gc.priority or "").upper())
@@ -819,6 +838,7 @@ def confirm_testcases(
         c = TestCase(
             project_id=project_id,
             requirement_id=body.requirement_id,
+            case_code=case_code,
             title=gc.title,
             module=(gc.module or "").strip() or None,
             precondition=clean_precondition(gc.precondition),
@@ -833,7 +853,7 @@ def confirm_testcases(
         )
         db.add(c)
         db.flush()
-        new_ids.append(c.id)
+        inserted.append(c)
         for order, st in enumerate(gc.steps, start=1):
             step_expected = (st.expected or "").strip() or STEP_EXPECTED_PLACEHOLDER
             db.add(
@@ -847,11 +867,11 @@ def confirm_testcases(
         enqueue_reindex(project_id, "case", c.id)
     db.commit()
     out: list[TestCaseOut] = []
-    for cid in new_ids:
+    for row in reversed(inserted):
         c = (
             db.query(TestCase)
             .options(selectinload(TestCase.steps))
-            .filter(TestCase.id == cid, TestCase.project_id == project_id)
+            .filter(TestCase.id == row.id, TestCase.project_id == project_id)
             .one()
         )
         out.append(_case_to_out(c))

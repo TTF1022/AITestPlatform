@@ -106,7 +106,8 @@ type PreviewTarget = {
 
 type ListPreviewSession = {
   requirement: Requirement
-  attachmentId: number
+  /** null = 手工正文 body_md */
+  attachmentId: number | null
 }
 
 type LinkedPlan = {
@@ -233,6 +234,7 @@ export default function RequirementList() {
   const [pendingFiles, setPendingFiles] = useState<UploadFile[]>([])
   const [listPreview, setListPreview] = useState<ListPreviewSession | null>(null)
   const [formPreview, setFormPreview] = useState<PreviewTarget | null>(null)
+  const [formBodyPreviewOpen, setFormBodyPreviewOpen] = useState(false)
   const [analysisReq, setAnalysisReq] = useState<Requirement | null>(null)
   const [analysisPending, setAnalysisPending] = useState<RequirementAnalysis | null>(null)
   const [analysisMessages, setAnalysisMessages] = useState<AnalysisChatMessage[]>([])
@@ -276,6 +278,7 @@ export default function RequirementList() {
     status: string
     priority?: string | undefined
   }>()
+  const formBodyMd = Form.useWatch('body_md', form) ?? ''
   const [importing, setImporting] = useState(false)
 
   const savedAttachments = editing?.attachments ?? []
@@ -787,6 +790,7 @@ export default function RequirementList() {
     setEditing(null)
     setPendingFiles([])
     setFormPreview(null)
+    setFormBodyPreviewOpen(false)
     form.setFieldsValue({
       title: '',
       body_md: '',
@@ -800,6 +804,7 @@ export default function RequirementList() {
     setEditing(r)
     setPendingFiles([])
     setFormPreview(null)
+    setFormBodyPreviewOpen(false)
     form.setFieldsValue({
       title: r.title,
       body_md: r.body_md,
@@ -829,12 +834,19 @@ export default function RequirementList() {
 
   function openListPreview(r: Requirement, att?: RequirementAttachment) {
     const first = att ?? r.attachments[0]
-    if (!first) return
-    setListPreview({ requirement: r, attachmentId: first.id })
+    if (first) {
+      setListPreview({ requirement: r, attachmentId: first.id })
+      return
+    }
+    if ((r.body_md || '').trim()) {
+      setListPreview({ requirement: r, attachmentId: null })
+    }
   }
 
   const listPreviewAtt =
-    listPreview?.requirement.attachments.find((a) => a.id === listPreview.attachmentId) ?? null
+    listPreview?.attachmentId != null
+      ? listPreview.requirement.attachments.find((a) => a.id === listPreview.attachmentId) ?? null
+      : null
 
   const actionBtnStyle = { fontSize: 12, paddingInline: 4 }
 
@@ -844,7 +856,7 @@ export default function RequirementList() {
         <Button type="link" size="small" style={actionBtnStyle} onClick={() => openEdit(r)}>
           编辑
         </Button>
-        {r.has_attachments && r.attachments[0] ? (
+        {(r.has_attachments && r.attachments[0]) || (r.body_md || '').trim() ? (
           <Button type="link" size="small" style={actionBtnStyle} onClick={() => openListPreview(r)}>
             预览
           </Button>
@@ -1040,6 +1052,7 @@ export default function RequirementList() {
           setEditing(null)
           setPendingFiles([])
           setFormPreview(null)
+          setFormBodyPreviewOpen(false)
           form.resetFields()
         }}
         onOk={submitModal}
@@ -1071,6 +1084,15 @@ export default function RequirementList() {
                     从文件导入
                   </Button>
                 </Upload>
+                <Button
+                  type="link"
+                  size="small"
+                  disabled={hasAttachments}
+                  style={{ padding: 0 }}
+                  onClick={() => setFormBodyPreviewOpen((v) => !v)}
+                >
+                  {formBodyPreviewOpen ? '收起预览' : '预览'}
+                </Button>
               </Space>
             }
             required={!hasAttachments}
@@ -1094,6 +1116,21 @@ export default function RequirementList() {
                 />
               </Form.Item>
             )}
+            {formBodyPreviewOpen && !hasAttachments ? (
+              <div
+                style={{
+                  marginTop: 12,
+                  border: '1px solid #f0f0f0',
+                  borderRadius: 8,
+                  overflow: 'auto',
+                  height: 280,
+                  padding: 12,
+                  background: '#fff',
+                }}
+              >
+                <MarkdownPane value={formBodyMd} />
+              </div>
+            ) : null}
           </Form.Item>
           <Form.Item
             label="附件"
@@ -1242,6 +1279,22 @@ export default function RequirementList() {
                 filename={listPreviewAtt.filename}
                 height={560}
               />
+            ) : listPreview.attachmentId === null ? (
+              <div
+                style={{
+                  height: 560,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  minHeight: 0,
+                  overflow: 'hidden',
+                }}
+              >
+                <MarkdownPane
+                  value={listPreview.requirement.body_md}
+                  withOutline
+                  className="plan-draft-md"
+                />
+              </div>
             ) : (
               <Typography.Text type="secondary">未找到附件</Typography.Text>
             )}

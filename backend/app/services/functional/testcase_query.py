@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Query, Session
 
 from app.models.functional.testcase import TestCase
@@ -24,7 +25,9 @@ def apply_case_filters(
         filtered = filtered.filter(TestCase.requirement_id == requirement_id)
     if search and search.strip():
         pat = f"%{search.strip()}%"
-        filtered = filtered.filter(TestCase.title.like(pat))
+        filtered = filtered.filter(
+            or_(TestCase.title.like(pat), TestCase.case_code.like(pat))
+        )
     mod = (module or "").strip()
     if mod:
         filtered = filtered.filter(TestCase.module == mod)

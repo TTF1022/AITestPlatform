@@ -134,6 +134,7 @@ class UiEnvUpdate(BaseModel):
     viewport: dict[str, int] | None = None
     variables: dict[str, str] | None = None
     secrets: dict[str, str] | None = None
+    remove_secret_keys: list[str] | None = None
     accounts: list[UiAccountIn] | None = None
     queue_name: str | None = Field(default=None, max_length=64)
     max_concurrency: int | None = Field(default=None, ge=1, le=32)

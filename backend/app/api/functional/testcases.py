@@ -26,6 +26,11 @@ from app.schemas.functional.testcase import (
     clean_precondition,
 )
 from app.services.functional.test_data_vars import as_str_dict, parse_test_data_text, variables_to_text
+from app.services.functional.testcase_code import (
+    allocate_case_codes,
+    assert_case_code_available,
+    clean_case_code,
+)
 from app.services.functional.testcase_export import build_xlsx_bytes, build_xmind_bytes
 from app.services.functional.testcase_query import (
     EXPORT_CASE_LIMIT,
@@ -104,6 +109,7 @@ def _case_to_out(c: TestCase, *, linked_ui_case_count: int = 0) -> TestCaseOut:
         project_id=c.project_id,
         requirement_id=c.requirement_id,
         title=c.title,
+        case_code=c.case_code,
         module=_clean_module(c.module),
         precondition=clean_precondition(c.precondition),
         test_data=clean_precondition(c.test_data),
@@ -238,9 +244,16 @@ def create_case(
     test_data = body.test_data
     if variables and not test_data:
         test_data = variables_to_text(variables) or None
+    requested_code = clean_case_code(body.case_code)
+    case_code = (
+        assert_case_code_available(db, project_id, requested_code)
+        if requested_code
+        else allocate_case_codes(db, project_id, 1)[0]
+    )
     c = TestCase(
         project_id=project_id,
         requirement_id=body.requirement_id,
+        case_code=case_code,
         title=body.title,
         module=_clean_module(body.module),
         precondition=body.precondition,
@@ -342,6 +355,13 @@ def update_case(
     data = body.model_dump(exclude_unset=True)
     steps_payload = data.pop("steps", None)
     variables_payload = data.pop("variables", None)
+    if "case_code" in data:
+        c.case_code = assert_case_code_available(
+            db,
+            project_id,
+            data.pop("case_code"),
+            exclude_id=c.id,
+        )
     if "requirement_id" in data:
         _validate_requirement_project(db, project_id, data["requirement_id"])
     if "tags" in data:
